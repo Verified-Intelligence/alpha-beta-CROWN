@@ -232,7 +232,10 @@ class BabsrBranching(NeuronBranchingHeuristic):
                             self.icp_score_counter = 0
                     else:
                         random_dict[b] = random_dict.get(b, 0) + 1
-                        for preferred_layer in np.random.choice(len(self.net.split_indices), len(self.net.split_indices), replace=False):
+                        num_split_nodes = len(self.net.split_nodes)
+                        for preferred_layer in np.random.choice(
+                            num_split_nodes, num_split_nodes, replace=False
+                        ):
                             if len(mask_item[preferred_layer].nonzero(as_tuple=False)) != 0:
                                 decision[b].append(
                                     (preferred_layer, mask_item[preferred_layer].nonzero(as_tuple=False)[0].item()))

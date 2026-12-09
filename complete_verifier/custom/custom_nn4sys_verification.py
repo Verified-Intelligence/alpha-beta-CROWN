@@ -18,6 +18,7 @@ import pdb
 import arguments
 
 from load_model import inference_onnx
+from attack import check_and_save_cex
 from auto_LiRPA import BoundedModule, BoundedTensor
 from auto_LiRPA.perturbations import *
 from auto_LiRPA.bound_ops import *
@@ -52,6 +53,7 @@ def compute_bounds(model_v1, model_v2, input_l, input_u, x=None, eps=None):
 
 @torch.no_grad()
 def verify(model_ori, model_v1, model_v2, data_ub=None, data_lb=None, spec=None):
+    """Return concrete bounds, plus a violating endpoint when one is found."""
     device = arguments.Config["general"]["device"]
 
     data_lb, data_ub = data_lb.to(device), data_ub.to(device)
@@ -124,13 +126,15 @@ def verify(model_ori, model_v1, model_v2, data_ub=None, data_lb=None, spec=None)
                     print(f'Adversarial example exists: l={l}, u={u}')
                     pred_l, pred_u = model_ori[-1](seg_l[k:(k+1)]), model_ori[-1](seg_u[k:(k+1)])
                     print(f'Model pred: {seg_l[k].item():.10g}->{pred_l.item()}, {seg_u[k].item():.10g}->{pred_u.item()}')
-                    unsafe = False
                     if spec[3] == 'lower':
-                        if pred_l < spec[2] or pred_u < spec[2]: unsafe = True
+                        lower_violates = pred_l < spec[2]
+                        upper_violates = pred_u < spec[2]
                     else:
-                        if pred_l > spec[2] or pred_u > spec[2]: unsafe = True
-                    if unsafe:
-                        return base[0], base[1], 'unsafe'
+                        lower_violates = pred_l > spec[2]
+                        upper_violates = pred_u > spec[2]
+                    if lower_violates or upper_violates:
+                        witness = seg_l[k:(k+1)] if lower_violates else seg_u[k:(k+1)]
+                        return base[0], base[1], witness
                     else:
                         return base[0], base[1]
     print()
@@ -229,7 +233,7 @@ def nn4sys_verification(model_ori, vnnlib, onnx_path):
         data_max = torch.tensor(spec[1], dtype=torch.float64).view(1, 1)
         res = verify(model_ori, model_v1, model_v2, data_ub=data_max, data_lb=data_min, spec=spec)
         if len(res) == 3:
-            assert res[2] == 'unsafe'
+            attack_x = res[2]
             unsafe = True
             break
         else:
@@ -269,6 +273,19 @@ def nn4sys_verification(model_ori, vnnlib, onnx_path):
 
     if unsafe:
         res = 'unsafe'
+        if arguments.Config['general']['save_adv_example']:
+            # Both attack and branch-and-bound retain the original scalar input.
+            attack_x = torch.as_tensor(attack_x, dtype=torch.float64, device=device).view(1, 1)
+            # Regression clauses describe safe lower/upper limits. The save
+            # boundary checks their violating half-spaces in C*y <= rhs form.
+            original_vnnlib = []
+            for lower, upper, limit, direction in vnnlib:
+                sign = 1. if direction == 'lower' else -1.
+                original_vnnlib.append((
+                    [[lower, upper]], [(np.array([[sign]]), np.array([sign * limit]))]))
+            res, _ = check_and_save_cex(
+                attack_x, model_ori[-1](attack_x).reshape(1, -1), original_vnnlib,
+                arguments.Config['attack']['cex_path'], 'unsafe')
     elif all_verified and time.time() - start_time <= arguments.Config["bab"]["timeout"] - 5:
         res = 'safe'
     else:

@@ -506,6 +506,32 @@ class TestClipDomains(unittest.TestCase):
         torch.testing.assert_close(
             (new_x_L <= new_x_U).all(1), torch.tensor([False, True]))
 
+    def test_overflowing_row_bounds_keep_domains_unresolved(self):
+        # The first midpoint and second affine product overflow in FP32.
+        x_L = torch.tensor([[2e38], [1e20], [1.], [0.]], dtype=torch.float32)
+        x_U = x_L.new_tensor([[2e38], [1e20], [2.], [1.]])
+        lA = x_L.new_tensor([[[1.]], [[1e20]], [[1.]], [[1.]]])
+        thresholds = x_L.new_tensor([[3e38], [2e38], [.5], [.5]])
+
+        lower, upper = clip_domains(x_L, x_U, thresholds, lA, torch.zeros_like(thresholds))
+
+        torch.testing.assert_close(lower[:2], x_L[:2], rtol=0, atol=0)
+        torch.testing.assert_close(upper[:2], x_U[:2], rtol=0, atol=0)
+        self.assertTrue((lower[2] > upper[2]).all())
+        torch.testing.assert_close(upper[3], x_U.new_tensor([.5]))
+
+    def test_overflowing_coordinate_candidates_keep_box_endpoints(self):
+        # A supplied row bound is finite, but the midpoint used to isolate
+        # either coordinate overflows.
+        x = torch.tensor([[-2e38], [2e38]], dtype=torch.float32)
+        lA = x.new_tensor([[[1.]], [[-1.]]])
+        dm_lb = lA.squeeze(-1) * x
+
+        lower, upper = clip_domains(x, x, torch.zeros_like(dm_lb), lA, None, dm_lb)
+
+        torch.testing.assert_close(lower, x, rtol=0, atol=0)
+        torch.testing.assert_close(upper, x, rtol=0, atol=0)
+
     def test_verified_zero_slope_domain_is_empty(self):
         """A flat affine certificate still removes the verified domain."""
         x_L = torch.zeros(2, 1)

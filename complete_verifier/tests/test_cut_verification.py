@@ -730,7 +730,7 @@ class TestSetCutParams(unittest.TestCase):
         batch_base = 2
         split_history = None
 
-        iteration = set_cut_params(self.mock_lirpa_net, batch_size, batch_base, split_history)
+        iteration = set_cut_params(self.mock_lirpa_net, batch_size, batch_base, split_history, num_specs=1)
 
         self.assertEqual(iteration, 100)
 
@@ -747,7 +747,7 @@ class TestSetCutParams(unittest.TestCase):
         batch_base = 2
         split_history = None
 
-        iteration = set_cut_params(self.mock_lirpa_net, batch_size, batch_base, split_history)
+        iteration = set_cut_params(self.mock_lirpa_net, batch_size, batch_base, split_history, num_specs=1)
 
         self.assertEqual(iteration, 50)
 
@@ -764,7 +764,7 @@ class TestSetCutParams(unittest.TestCase):
         batch_base = 2
         split_history = None
 
-        set_cut_params(self.mock_lirpa_net, batch_size, batch_base, split_history)
+        set_cut_params(self.mock_lirpa_net, batch_size, batch_base, split_history, num_specs=1)
 
         # Check general_beta was set on cut_module
         general_beta = self.mock_lirpa_net.net.cut_module.general_beta
@@ -782,26 +782,28 @@ class TestSetCutParams(unittest.TestCase):
         batch_size = 2
         batch_base = 2
         num_constrs = 10
+        num_specs = 2
 
         # Create split_history with general_betas
         split_history = [
             {
-                'general_betas': torch.randn(2, 1, 1, num_constrs),
+                'general_betas': torch.rand(2, num_specs, 1, num_constrs),
                 'cut_timestamp': 1
             },
             {
-                'general_betas': torch.randn(2, 1, 1, num_constrs),
+                'general_betas': torch.rand(2, num_specs, 1, num_constrs),
                 'cut_timestamp': 1
             }
         ]
 
-        set_cut_params(self.mock_lirpa_net, batch_size, batch_base, split_history)
+        set_cut_params(self.mock_lirpa_net, batch_size, batch_base, split_history, num_specs=num_specs)
 
         # Check that cut_beta_params was set
         self.assertIsNotNone(self.mock_lirpa_net.net.cut_beta_params)
 
         general_beta = self.mock_lirpa_net.net.cut_beta_params[0]
-        self.assertEqual(general_beta.dtype, torch.float64)
+        expected = torch.cat([sh['general_betas'] for sh in split_history], dim=2)
+        torch.testing.assert_close(general_beta, expected.to(torch.float64))
         self.assertTrue(general_beta.requires_grad)
         self.assertTrue(general_beta.is_leaf)
         optimizer = torch.optim.Adam([general_beta], lr=0.1)
@@ -829,7 +831,7 @@ class TestSetCutParams(unittest.TestCase):
             }
         ]
 
-        set_cut_params(self.mock_lirpa_net, batch_size, batch_base, split_history)
+        set_cut_params(self.mock_lirpa_net, batch_size, batch_base, split_history, num_specs=1)
 
         # Should still succeed without errors
 
@@ -850,7 +852,7 @@ class TestSetCutParams(unittest.TestCase):
         batch_base = 2
         split_history = None
 
-        set_cut_params(self.mock_lirpa_net, batch_size, batch_base, split_history)
+        set_cut_params(self.mock_lirpa_net, batch_size, batch_base, split_history, num_specs=1)
 
         self.assertEqual(mock_activation.cut_module, self.mock_lirpa_net.net.cut_module)
         self.assertTrue(mock_activation.cut_used)
@@ -868,7 +870,7 @@ class TestSetCutParams(unittest.TestCase):
         batch_base = 2
         split_history = None
 
-        set_cut_params(self.mock_lirpa_net, batch_size, batch_base, split_history)
+        set_cut_params(self.mock_lirpa_net, batch_size, batch_base, split_history, num_specs=1)
 
         timestamps = self.mock_lirpa_net.net.cut_module.cut_timestamps
         self.assertEqual(len(timestamps), batch_size)
@@ -1142,7 +1144,7 @@ class TestIntegrationScenarios(unittest.TestCase):
         ]
 
         # Should not raise
-        iteration = set_cut_params(self.mock_lirpa_net, batch_size, batch_base, split_history)
+        iteration = set_cut_params(self.mock_lirpa_net, batch_size, batch_base, split_history, num_specs=1)
         self.assertEqual(iteration, 25)
 
 

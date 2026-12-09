@@ -258,7 +258,6 @@ class TestVNNLib2StrictCounterexample:
     def _check_without_saving(self, adv_input, adv_output, vnnlib):
         with patch.dict(arguments.Config['general'], {
             'save_adv_example': False,
-            'eval_adv_example': False,
         }):
             return check_and_save_cex(
                 adv_input, adv_output, vnnlib, "unused.txt", "unsafe")
@@ -345,13 +344,12 @@ class TestCounterexampleSaving(unittest.TestCase):
         entries, metadata = read_vnnlib2(path)
         return VNNLibEntries(entries, metadata)
 
-    def _config(self, cex_path, eval_adv_example=False,
+    def _config(self, cex_path,
                 verify_onnxruntime_output=False,
                 onnx_path='model.onnx', vnnlib_path='property.vnnlib'):
         return (
             patch.dict(arguments.Config['general'], {
                 'save_adv_example': True,
-                'eval_adv_example': eval_adv_example,
                 'onnx_adv_example': False,
                 'verify_onnxruntime_output': verify_onnxruntime_output,
             }),
@@ -409,6 +407,29 @@ class TestCounterexampleSaving(unittest.TestCase):
                 content = cex_file.read()
             self.assertIn('(X_0', content)
             self.assertIn('(Y_0', content)
+
+    def test_nhwc_saver_restores_original_input_order(self):
+        """Saved pixels use NHWC order while validation sees the NCHW input box."""
+        from custom.custom_adv_saver import customized_nhwc_saver
+
+        # Two channels with two pixels distinguish channel-first and channel-last order.
+        x = torch.tensor([[[[0., 1.]], [[2., 3.]]]])
+        vnnlib = [([[0., 0.], [1., 1.], [2., 2.], [3., 3.]],
+                   [(np.array([[1.]]), np.array([0.]))])]
+        with tempfile.TemporaryDirectory() as temp_dir:
+            path = os.path.join(temp_dir, 'cex.txt')
+            patches = self._config(path)
+            with patches[0], patches[1], patches[2], patches[3], \
+                    patch.object(attack_utils_module, 'nhwc_saver', customized_nhwc_saver,
+                                 create=True), \
+                    patch.dict(arguments.Config['attack'], {'adv_saver': 'nhwc_saver'}):
+                status, success = check_and_save_cex(
+                    x, torch.tensor([[0.]]), vnnlib, path, 'unsafe')
+            self.assertEqual(status, 'unsafe')
+            self.assertTrue(success)
+            with open(path, encoding='utf-8') as cex_file:
+                self.assertEqual(cex_file.read(),
+                                 '((X_0  0.0)\n(X_1  2.0)\n(X_2  1.0)\n(X_3  3.0)\n(Y_0  0.0))')
 
     def test_configured_saver_can_receive_vnnlib(self):
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -527,32 +548,6 @@ class TestCounterexampleSaving(unittest.TestCase):
                 '13',
             ])
 
-    def test_vnnlib2_eval_adv_example_skips_external_checker(self):
-        with tempfile.TemporaryDirectory() as temp_dir:
-            path = os.path.join(temp_dir, 'cex.txt')
-            vnnlib = self._vnnlib2(temp_dir, """
-(vnnlib-version <2.0>)
-(declare-network f
-  (declare-input X Real [1])
-  (declare-output Y Real [1])
-)
-(assert (<= Y[0] 0.0))
-""")
-            patches = self._config(path, eval_adv_example=True)
-            with patches[0], patches[1], patches[2], patches[3], \
-                    patch.object(
-                        attack_utils_module, 'default_adv_verifier',
-                        return_value=True), \
-                    patch.object(
-                        attack_utils_module.subprocess, 'run') as mock_run:
-                status, success = check_and_save_cex(
-                    torch.tensor([[0.5]]),
-                    torch.tensor([[-1.0]]),
-                    vnnlib, path, 'unsafe')
-
-            self.assertEqual(status, 'unsafe')
-            self.assertTrue(success)
-            mock_run.assert_not_called()
 
     def test_onnxruntime_spec_check_rejects_nonviolating_cex(self):
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -701,23 +696,6 @@ class TestCounterexampleSaving(unittest.TestCase):
             self.assertFalse(success)
             self.assertFalse(os.path.exists(path))
 
-    def test_external_validation_failure_raises(self):
-        with tempfile.TemporaryDirectory() as temp_dir:
-            path = os.path.join(temp_dir, 'cex.txt')
-            patches = self._config(path, eval_adv_example=True)
-            error = attack_utils_module.subprocess.CalledProcessError(
-                1, ['check_counterexample.py'])
-            with patches[0], patches[1], patches[2], patches[3], \
-                    patch.object(
-                        attack_utils_module.subprocess, 'run',
-                        side_effect=error) as mock_run:
-                with self.assertRaises(
-                        attack_utils_module.subprocess.CalledProcessError):
-                    check_and_save_cex(
-                        torch.tensor([[0.5]]), torch.tensor([[0.0]]),
-                        self._vnnlib(), path, 'unsafe')
-
-            self.assertEqual(mock_run.call_count, 1)
 
     def test_saver_failure_raises(self):
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -946,6 +924,77 @@ class TestAttackWithGeneralSpecs(unittest.TestCase):
         self.assertEqual(validator.call_count, 2)
         self.assertEqual(pgd_attack.call_count, 2)
 
+    @staticmethod
+    def l2_config(**attack_overrides):
+        """Config for an unmocked L2 PGD run."""
+        attack_config = {
+            'general_attack': True,
+            'pgd_alpha': 'auto',
+            'pgd_alpha_scale': False,
+            'pgd_restarts': 2,
+            'pgd_batch_size': 2,
+            'pgd_steps': 20,
+            'pgd_lr_decay': 0.99,
+            'pgd_early_stop': False,
+            'pgd_restart_when_stuck': False,
+            'attack_tolerance': 0.0,
+            'gama_lambda': 0.5,
+            'gama_decay': 0.9,
+            'pgd_loss': 'default_pgd_loss',
+            'pgd_loss_mode': 'hinge',
+            'adv_example_finalizer': 'default_adv_example_finalizer',
+        }
+        attack_config.update(attack_overrides)
+        return {'specification': {'norm': 2}, 'attack': attack_config,
+                'bab': {'attack': {'enabled': False}}}
+
+    def test_l2_searches_the_ball_without_the_data_range(self):
+        """L2 PGD searches the certified ball, not the box clipped to the data range.
+
+        The only counterexamples have x_0 <= -0.02 < 0.
+        """
+        from attack.attack_interface import attack_with_general_specs
+
+        model = nn.Linear(2, 2)
+        with torch.no_grad():
+            # Margin y_0 - y_1 = x_0 + 0.02.
+            model.weight.copy_(torch.tensor([[1.0, 0.0], [0.0, 0.0]]))
+            model.bias.copy_(torch.tensor([0.02, 0.0]))
+        x, eps = torch.tensor([[0.05, 0.5]]), 0.1
+
+        with patch('arguments.Config', self.l2_config()):
+            success, best_or_idx, adv_input, _, _, _ = attack_with_general_specs(
+                model, x, (x - eps).clamp(min=0), x + eps,
+                torch.tensor([[1.0, -1.0]]), torch.zeros(1), torch.tensor([1]),
+                attack_norm=2, attack_epsilon=eps,
+            )
+
+        adv = adv_input[best_or_idx]
+        self.assertTrue(success.all())
+        self.assertLessEqual(adv[0, 0].item(), -0.02 + 1e-6)
+        self.assertLessEqual((adv - x).norm().item(), eps + 1e-6)
+
+    def test_l2_rejects_options_without_an_l2_version(self):
+        """L2 PGD raises on options that are not defined for a ball."""
+        from attack.attack_interface import attack_with_general_specs
+
+        x = torch.zeros(1, 2)
+        cases = [
+            ({'general_attack': False}, {}),
+            ({'pgd_alpha_scale': True}, {}),
+            ({}, {'initialization': 'osi'}),
+            ({}, {'GAMA_loss': True}),
+        ]
+        for attack_overrides, kwargs in cases:
+            with self.subTest(**attack_overrides, **kwargs), \
+                    patch('arguments.Config', self.l2_config(**attack_overrides)), \
+                    self.assertRaises(NotImplementedError):
+                attack_with_general_specs(
+                    nn.Linear(2, 2), x, x - 0.1, x + 0.1,
+                    torch.tensor([[1.0, -1.0]]), torch.zeros(1), torch.tensor([1]),
+                    attack_norm=2, attack_epsilon=0.1, **kwargs,
+                )
+
 
 class TestDefaultAdvVerifier(unittest.TestCase):
     """Tests for default_adv_verifier function."""
@@ -1136,6 +1185,19 @@ class TestIsSpecificationVio(unittest.TestCase):
             box_spec_list, x_list, expected_y, tol=CEX_INPUT_TOLERANCE)
 
         self.assertFalse(result)  # Input outside box, so no violation found
+
+    def test_l2_ball_input(self):
+        """An L2 input set is a ball (a dict), not a box, and may leave the data range."""
+        ball = {'X': torch.tensor([[0.05, 0.5]]), 'eps': 0.1, 'norm': 2}
+        box_spec_list = [(ball, [([[1.0, -1.0]], [0.0])])]
+        expected_y = torch.tensor([-1.0, 0.0])  # y_0 - y_1 = -1 <= 0, violated
+
+        # Inside the ball, below the data range [0, 1].
+        self.assertTrue(is_specification_vio(
+            box_spec_list, torch.tensor([-0.02, 0.5]), expected_y, tol=CEX_INPUT_TOLERANCE))
+        # Outside the ball.
+        self.assertFalse(is_specification_vio(
+            box_spec_list, torch.tensor([0.05, 0.7]), expected_y, tol=CEX_INPUT_TOLERANCE))
 
 
 class TestAdvExample(unittest.TestCase):

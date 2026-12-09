@@ -1103,5 +1103,36 @@ class TestSetUnverifiedOrMaskEdgeCases(unittest.TestCase):
         self.assertEqual(handler.unverified_or_indices.shape[0], 0)
 
 
+def test_constraint_tolerance_sets_initial_bound_stop_threshold(monkeypatch):
+    from types import SimpleNamespace
+    from auto_LiRPA import BoundedTensor, PerturbationLpNorm
+    import arguments
+    from incomplete_verifier_func import incomplete_verifier
+    from specifications import BatchedSpecs
+
+    cfg = arguments.ConfigHandler()
+    cfg.parse_config(['--device', 'cpu'], verbose=False)
+    cfg['general']['return_optimized_model'] = True
+    cfg['solver']['bound_prop_method'] = 'crown'
+    cfg['bab']['branching']['input_split']['enable'] = True
+    monkeypatch.setattr(arguments, 'Config', cfg)
+    cfg.register_extension('example', lambda handler: None,
+                           {'constraint_tolerance': lambda rhs: rhs + .5},
+                           lambda handler: True)
+
+    lo = torch.tensor([[.25, .25]])
+    x = BoundedTensor(lo, PerturbationLpNorm(x_L=lo, x_U=lo + .5))
+    specs = BatchedSpecs(1, x, torch.eye(2).unsqueeze(0), torch.zeros(1, 2),
+                         torch.tensor([2]), True, True)
+    owner = SimpleNamespace(vnnlib_handler=SimpleNamespace(all_specs=specs))
+    with cfg.activated('example'):
+        net, _ = incomplete_verifier(owner, torch.nn.Identity())
+        stop = net.net.bound_opts['optimize_bound_args']['stop_criterion_func']
+        # A bound of .25 fails the relaxed threshold .5, but would pass the
+        # original threshold 0.
+        assert not stop(lo).any()
+        assert stop(lo + .5).all()
+
+
 if __name__ == '__main__':
     unittest.main()

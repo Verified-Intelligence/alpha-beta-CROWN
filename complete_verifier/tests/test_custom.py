@@ -22,6 +22,7 @@ from unittest import mock
 import torch
 import torch.nn as nn
 import numpy as np
+import pytest
 
 # Add complete_verifier to path
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -29,10 +30,53 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from custom import custom_model_loader
 from custom import custom_adhoc_tuning
 from custom import custom_soundness_attack
+from custom import custom_nn4sys_verification
 from custom.custom_model_loader import conv_output_shape, transpose_linear_layers
 from custom.custom_op import (
     LinearMaskedReluOp, LinearMaskedRelu
 )
+
+
+@pytest.mark.parametrize('direction, expected', [('lower', 0.), ('upper', 1.)])
+def test_nn4sys_branching_returns_violating_endpoint(monkeypatch, direction, expected):
+    """A stable scalar segment retains the endpoint that violates its output limit."""
+    module = custom_nn4sys_verification
+    monkeypatch.setattr(module.arguments, 'Config', {'general': {'device': 'cpu'}})
+    monkeypatch.setattr(module, 'compute_bounds',
+                        lambda *args, **kwargs: (torch.tensor([-1.]), torch.tensor([2.])))
+    relaxation = SimpleNamespace(relus=[])
+    result = module.verify(
+        [nn.Identity()], relaxation, relaxation,
+        data_lb=torch.tensor([[0.]]), data_ub=torch.tensor([[1.]]),
+        spec=(0., 1., 0.5, direction))
+    torch.testing.assert_close(result[2], torch.tensor([[expected]]))
+
+
+@pytest.mark.parametrize('source, direction, limit', [
+    ('attack', 'lower', 1.), ('branching', 'upper', 0.1),
+])
+@pytest.mark.parametrize('saving', [False, True])
+def test_nn4sys_saves_discovered_witness(tmp_path, monkeypatch, source, direction, limit, saving):
+    """Both unsafe discovery paths pass the original input through validated saving."""
+    module = custom_nn4sys_verification
+    witness_path = tmp_path / 'witness.txt'
+    config = module.arguments.ConfigHandler()
+    config.parse_config(args=['--device', 'cpu', '--cex_path', str(witness_path)]
+                        + (['--save_adv_example'] if saving else []), verbose=False)
+    monkeypatch.setattr(module.arguments, 'Config', config)
+    monkeypatch.setattr(module, 'BoundedModule', lambda model, *args, **kwargs: model)
+    monkeypatch.setattr(module, 'attack_nn4sys',
+                        lambda *args: 0.25 if source == 'attack' else None)
+    monkeypatch.setattr(module, 'verify',
+                        lambda *args, **kwargs: (0., 1., torch.tensor([[0.25]])))
+
+    status = module.nn4sys_verification(
+        [nn.Identity(), nn.Identity(), nn.Identity()], [(0., 1., limit, direction)], 'model.onnx')
+
+    assert status == 'unsafe'
+    assert witness_path.exists() == saving
+    if saving:
+        assert witness_path.read_text() == '((X_0  0.25)\n(Y_0  0.25))'
 
 
 class TestNN4SysTuning(unittest.TestCase):

@@ -62,6 +62,20 @@ def cut_verification(net, domains, recorder: Optional[CplexCutRecorder] = None):
     print('======================Cut verification ends======================')
 
 
+def reset_cuts(net: 'LiRPANet'):
+    """Discard the installed cuts and warm starts before binding a new query."""
+    net.net.cut_used = False
+    net.net.cut_module = None
+    net.net.cut_timestamp = -1
+    net.net.cut_beta_params = []
+    for activation in set(net.net.relus).union(net.net.get_splittable_activations()):
+        activation.cut_used = False
+        activation.cut_module = None
+    net.cutter.cuts = None
+    net.cutter.cut_module = None
+    net.cutter.cut_timestamp = -1
+
+
 def set_cuts(self: 'LiRPANet'):
     assert self.cutter is not None, "Cutter should be created in incomplete verification."
     
@@ -156,7 +170,7 @@ def create_cutter(self: 'LiRPANet', A, x):
         self.create_mip_building_proc(x)
 
 
-def set_cut_params(self: 'LiRPANet', batch_size, batch_base, split_history):
+def set_cut_params(self: 'LiRPANet', batch_size, batch_base, split_history, *, num_specs):
     cut_iteration = arguments.Config["bab"]["cut"]["bab_iteration"]
 
     num_constrs = self.net.cut_module.cut_bias.size(0)
@@ -164,23 +178,25 @@ def set_cut_params(self: 'LiRPANet', batch_size, batch_base, split_history):
     # Change the number of iterations during cuts.
     iteration = cut_iteration if cut_iteration > 0 else iteration
 
-    # each general_beta: 2 (lA, uA), spec (out_c, out_h, out_w), batch, num_cuts
+    # Each lower/upper objective row in C, including padding, has its own
+    # multipliers: [2, spec, batch, num_cuts].
     final_node = self.net[self.net.final_name]
     general_beta = self.cutter.beta_init * torch.ones(
-        (2, 1, batch_size, num_constrs),
+        (2, num_specs, batch_size, num_constrs),
         dtype=self.net.get_output_dtype(final_node),
         device=self.net.device)
     if split_history is not None:
         # general beta warm up
         for batch_sh, sh in enumerate(split_history):
             if "general_betas" in sh and sh["cut_timestamp"] == self.net.cut_timestamp:
-                if sh["general_betas"].shape[-1] == num_constrs:
-                    # It only happens when using cplex cuts, the cuts are added before the
-                    # bound computation, so that batch_base = len(split_history), we want to set the
-                    # general beta for each batch.
+                warm_beta = sh["general_betas"]
+                if warm_beta.shape == (2, num_specs, 1, num_constrs):
                     assert batch_base == len(split_history)
-                    general_beta[:, :, batch_sh: batch_sh+1, :] = sh["general_betas"].detach().clone()
-                    general_beta[:, :, batch_sh+batch_base: batch_sh+batch_base+1, :] = sh["general_betas"].detach().clone()
+                    general_beta[:, :, batch_sh:batch_sh + 1, :] = warm_beta.detach()
+                    # A doubled batch can supply a single history for both children.
+                    other_child = batch_sh + batch_base
+                    if other_child < batch_size:
+                        general_beta[:, :, other_child:other_child + 1, :] = warm_beta.detach()
 
     general_beta = general_beta.detach()
     general_beta.requires_grad = True

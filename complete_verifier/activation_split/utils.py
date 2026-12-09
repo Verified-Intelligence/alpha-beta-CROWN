@@ -23,6 +23,19 @@ from state.traits_mixin import (
 )
 
 
+def all_nodes_split_mask(net, depths, device=None):
+    """Return domains whose depth exhausts the initial ReLU phase count.
+
+    net.split_depth_is_finite identifies ReLU-only bound graphs. General
+    nonlinear coordinates allow repeated interval splits and stay eligible
+    at every depth. The Boolean mask follows depths, on the requested device.
+    """
+    depths = torch.as_tensor(depths, device=device)
+    if net.split_depth_is_finite:
+        return depths >= net.tot_ambi_nodes
+    return torch.zeros_like(depths, dtype=torch.bool)
+
+
 def mask_tensor_first_dim(obj, mask: torch.Tensor) -> Any:
     if isinstance(obj, torch.Tensor):
         return obj[mask]

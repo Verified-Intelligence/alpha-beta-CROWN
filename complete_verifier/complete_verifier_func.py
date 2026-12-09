@@ -67,6 +67,7 @@ def bab(self: 'ABCROWN',
 
     enable_cuts = arguments.Config['bab']['cut']['enabled']
     cplex_cuts = (enable_cuts and arguments.Config['bab']['cut']['cplex_cuts'])
+    biccos_cuts = enable_cuts and arguments.Config['bab']['cut']['biccos']['enabled']
     all_node_split_LP = arguments.Config['solver']['beta-crown']['all_node_split_LP']
     bab_attack_enabled = arguments.Config['bab']['attack']['enabled']
 
@@ -108,6 +109,8 @@ def bab(self: 'ABCROWN',
             bab_batch_size = total_num_or_spec
         num_batches = (total_num_or_spec + bab_batch_size - 1) // bab_batch_size
 
+        # BICCOS receives one disjunct per batch and uses its unpadded width.
+        biccos_spec_sizes = or_spec_size.tolist() if biccos_cuts and not solving_mode else None
         result = [float("inf"), 0, "safe"]
 
         total_visited_domain = DomainDB.new_db()
@@ -138,6 +141,7 @@ def bab(self: 'ABCROWN',
                 reference_dict=batch_reference_dict,
                 timeout=timeout,
                 max_iterations=max_iterations,
+                num_specs=None if biccos_spec_sizes is None else biccos_spec_sizes[batch_idx],
             )
 
             if cplex_cuts:

@@ -19,6 +19,7 @@ import torch
 import arguments
 
 from auto_LiRPA.utils import stop_criterion_all, stop_criterion_batch_any, stop_criterion_general
+from state.alpha import sdp_state_dicts
 
 class PruneAfterCROWN:
     def __init__(self, net, x, c, rhs, lb, aux_reference_bounds, stop_criterion, or_spec_size=None):
@@ -84,7 +85,7 @@ class PruneAfterCROWN:
                 aux_reference_bounds[node][1] = reference_bounds[1].index_select(
                     self.prune_dim, self.unverified_indices)
 
-        optimizable_activations = net.get_enabled_opt_act()
+        optimizable_activations = net.get_enabled_alpha_activations()
         for m in optimizable_activations:
             # When the intermediate alphas are not shared,
             # Prune all the intermediate alphas.
@@ -92,6 +93,15 @@ class PruneAfterCROWN:
                 if optimize_disjuncts_separately or spec_name == final_name:
                     m.alpha[spec_name] = alpha.index_select(
                         self.prune_dim_alpha, self.unverified_indices).detach()
+            # The split-PDHG state has alpha's layout [side, spec, batch, ...]: prune it alike.
+            for group in sdp_state_dicts(m).values():
+                for spec_name, value in list(group.items()):
+                    if (isinstance(value, torch.Tensor)
+                            and (optimize_disjuncts_separately or spec_name == final_name)):
+                        group[spec_name] = value.index_select(
+                            self.prune_dim_alpha,
+                            self.unverified_indices.to(value.device)
+                        ).detach().requires_grad_(value.requires_grad)
 
         # Step 3: Set the stop criterion function for the pruned indices.
         if stop_criterion == stop_criterion_batch_any:

@@ -332,6 +332,7 @@ class TestGetBranchingDecisions(unittest.TestCase):
     def _create_heuristic(self, filter_enabled=False, relu_only=False):
         """Create a NonlinearBranching instance for testing."""
         mock_net = _create_mock_net()
+        mock_net.split_nodes = [_create_mock_node('layer')]
 
         kwargs = {
             'branching_point_method': 'uniform',
@@ -359,7 +360,8 @@ class TestGetBranchingDecisions(unittest.TestCase):
         ))
         heuristic.format_decisions = MagicMock(return_value=([([0, 0])], [0.5], 1))
 
-        domains = {'lower_bounds': {'layer': torch.randn(1, 10)}}
+        domains = {'lower_bounds': {'layer': torch.randn(1, 10)},
+                   'mask': {'layer': torch.ones(1, 10, dtype=torch.bool)}}
 
         # Call with split_depth > 1
         result = heuristic.compute_branching_decisions(
@@ -380,7 +382,8 @@ class TestGetBranchingDecisions(unittest.TestCase):
         ))
         heuristic.format_decisions = MagicMock(return_value=([([0, 0])], [0.5], 1))
 
-        domains = {'lower_bounds': {'layer': torch.randn(1, 10)}}
+        domains = {'lower_bounds': {'layer': torch.randn(1, 10)},
+                   'mask': {'layer': torch.ones(1, 10, dtype=torch.bool)}}
 
         heuristic.compute_branching_decisions(
             domains, split_depth=1, branching_candidates=10
@@ -405,7 +408,8 @@ class TestGetBranchingDecisions(unittest.TestCase):
         ))
         heuristic.format_decisions = MagicMock(return_value=([([0, 0])], [0.5], 1))
 
-        domains = {'lower_bounds': {'layer': torch.randn(1, 10)}}
+        domains = {'lower_bounds': {'layer': torch.randn(1, 10)},
+                   'mask': {'layer': torch.ones(1, 10, dtype=torch.bool)}}
 
         heuristic.compute_branching_decisions(
             domains, split_depth=1, branching_candidates=2

@@ -21,6 +21,7 @@ import torch
 
 import arguments
 from heuristics.base import NeuronBranchingHeuristic
+from heuristics.decision_types import BranchingDecisions
 from heuristics.nonlinear.babsr import BaBSRNonlinearBranching
 from heuristics.nonlinear.utils import set_roots
 from heuristics.nonlinear.bp_opt import BranchingPointOpt
@@ -199,6 +200,17 @@ class NonlinearBranching(NeuronBranchingHeuristic):
     def compute_branching_decisions(self, domains, split_depth=1,
                                 branching_candidates=1, verbose=False,
                                 branching_reduceop='min', **kwargs):
+        self.update_batch_size_and_device(domains['lower_bounds'])
+        # Each entry marks a domain with an enabled split candidate.
+        can_split = torch.zeros(self.batch_size, dtype=torch.bool, device=self.device)
+        for node in self.net.split_nodes:
+            can_split |= domains['mask'][node.name].any(dim=1)
+        # A shared split depth is zero when any domain exhausts its candidates.
+        if not can_split.all():
+            return BranchingDecisions(
+                branching_decision=[], branching_points=None,
+                split_depth=0, batch_size=self.batch_size)
+
         # Only split_depth = 1 is supported for now
         if split_depth > 1:
             split_depth = 1

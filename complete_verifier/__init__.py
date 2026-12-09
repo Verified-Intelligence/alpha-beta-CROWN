@@ -15,7 +15,7 @@
 import sys
 import os
 
-__version__ = '0.8.0'
+__version__ = '0.8.1'
 
 print("Adding complete_verifier to sys.path")
 sys.path = [os.path.dirname(__file__)] + sys.path

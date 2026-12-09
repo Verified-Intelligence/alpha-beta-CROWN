@@ -37,7 +37,7 @@ from auto_LiRPA.utils import (
 from domain_clipper import DomainClipScorer
 from heuristics import get_branching_heuristic
 from state import WorkingIntermBoundsInfo, IntermBoundsFactory
-from cuts.cut_verification import cut_verification
+from cuts.cut_verification import cut_verification, reset_cuts
 from cuts.infered_cuts import BICCOS
 from utils import (
     Stats,
@@ -72,8 +72,13 @@ def general_bab(
     reference_dict,
     timeout=None,
     max_iterations=None,
+    num_specs=None,
 ):
-    """Entry point for ReLU BaB."""
+    """Entry point for ReLU BaB.
+
+    max_iterations: Main-loop round budget; None uses the configured value,
+        -1 allows unlimited rounds, and 0 performs zero rounds.
+    """
     start_time = time.time()
     stats = Stats()
 
@@ -82,6 +87,8 @@ def general_bab(
     bab_args = arguments.Config["bab"]
     branch_args = bab_args["branching"]
     timeout = timeout or bab_args["timeout"]
+    # Wall-clock deadline, for bound solvers with their own time budget (SDP-CROWN children).
+    net.bab_deadline = start_time + timeout
     max_domains = bab_args["max_domains"]
     batch = solver_args["batch_size"]
     cut_enabled = bab_args["cut"]["enabled"]
@@ -90,7 +97,8 @@ def general_bab(
         bab_args["clip_n_verify"]["clip_input_domain"]["enabled"]
         or bab_args["clip_n_verify"]["clip_interm_domain"]["enabled"]
     )
-    max_iterations = max_iterations or bab_args["max_iterations"]
+    if max_iterations is None:
+        max_iterations = bab_args["max_iterations"]
     MTS_enabled = (
         biccos_args["enabled"] and biccos_args["multi_tree_branching"]["enabled"]
     )
@@ -105,6 +113,8 @@ def general_bab(
     refined_betas = reference_dict.get("refined_betas", None)
 
     # ============ Initialize LiRPANet for ReLU BaB iteration ============
+    if cut_enabled:
+        reset_cuts(net)
     # Initialize BaB with bounds produced by incomplete verification.
     ret = net.build_with_refined_bounds(
         x,
@@ -128,16 +138,17 @@ def general_bab(
 
     initial_bs_ratio = None
     if cut_enabled:
-        # Always reset the cut module if it exists
-        net.net.cut_timestamp = -1
-        net.net.cut_module = None
         # All intermediate bounds are set during the incomplete verification phase.
         # We only need to set the final layer bounds here.
         net.net[net.net.final_name].lower = global_lb
         net.net[net.net.final_name].upper = global_ub
         net.set_cuts()
         if biccos_args["enabled"]:
-            net.biccos = BICCOS(ret, rhs, net.final_name)
+            net.biccos = BICCOS(
+                ret, rhs, net.final_name,
+                relu_input_names=[relu.inputs[0].name for relu in net.cutter.relus],
+                num_specs=num_specs,
+            )
             initial_bs_ratio, MTS_enabled = net.biccos.set_auto_params()
 
     net.interm_transfer = bab_args["interm_transfer"]
@@ -361,7 +372,7 @@ def general_bab(
         print(f"Cumulative time: {time.time() - start_time}\n")
 
     if not result:
-        # No domains left and not timed out.
-        result = "safe"
+        # Queue exhaustion establishes safety; pending domains remain unresolved.
+        result = "safe" if len(domains) == 0 else "unknown"
 
     return global_lb, stats.visited, result, stats

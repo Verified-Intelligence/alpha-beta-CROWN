@@ -31,6 +31,7 @@ except:  # pylint: disable=bare-except
 
 from auto_LiRPA.bound_ops import BoundConv, BoundLinear, BoundBatchNormalization, BoundAdd
 from utils import get_reduce_op, get_batch_size_from_masks
+from activation_split.utils import all_nodes_split_mask
 import torch.nn as nn
 from typing import TYPE_CHECKING
 
@@ -413,9 +414,14 @@ def all_node_split_LP(arg):
 def batch_verification_all_node_split_LP(
     net: "LiRPANet", d, ret, split, stats, working_interm_info
 ):
+    """Refine fully phased ReLU domains and return whether a counterexample exists."""
     global termination_flag_lp
     global multiprocess_lp_model
     global input_name
+
+    fully_split = all_nodes_split_mask(net, d['depths'])
+    if not fully_split.any():
+        return False
 
     # Here we directly use the settings from mip
     mip_multi_proc = arguments.Config["solver"]["mip"]["parallel_solvers"]
@@ -447,7 +453,7 @@ def batch_verification_all_node_split_LP(
         dlb = [dlbs[domain_idx: domain_idx + 1] for dlbs in dom_lb_all]
         dub = [dubs[domain_idx: domain_idx + 1] for dubs in dom_ub_all]
         decision_threshold = rhs.to(dom_lb[0].device)[domain_idx if domain_idx < (len(dom_lb)//2) else domain_idx - (len(dom_lb)//2)]
-        if depths[domain_idx] == net.tot_ambi_nodes and torch.any(dlb[-1] <= decision_threshold):
+        if fully_split[domain_idx] and torch.any(dlb[-1] <= decision_threshold):
             all_node_model_para_list.append((pre_relu_layer_names, relu_layer_names, orig_out_vars, dlb, dub, decision_threshold, domain_idx))
 
     # Return False if all safe, return True when there exists a counterexample

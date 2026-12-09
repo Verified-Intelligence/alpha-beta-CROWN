@@ -127,5 +127,33 @@ class TestPGDAttackResult(unittest.TestCase):
         self.assertIsNotNone(result.adv_input_all)
 
 
+class TestL2Projection(unittest.TestCase):
+    """Tests for l2_delta_norm and project_l2_delta in attack_utils."""
+
+    def test_l2_delta_norm(self):
+        """One Euclidean norm per leading coordinate; invalid start dims raise."""
+        from attack.attack_utils import l2_delta_norm
+        delta = torch.randn(2, 3, 4, 5)
+
+        norm = l2_delta_norm(delta, 2)
+
+        self.assertEqual(norm.shape, (2, 3))
+        self.assertTrue(torch.allclose(norm[1, 2], delta[1, 2].norm()))
+        for dim in (0, 4):
+            with self.assertRaises(ValueError):
+                l2_delta_norm(delta, dim)
+
+    def test_project_l2_delta(self):
+        """Points outside the ball move radially onto it; points inside stay."""
+        from attack.attack_utils import project_l2_delta
+        # Norms 2, 0.2 and 0.
+        delta = torch.stack([torch.full((2, 2), 1.0), torch.full((2, 2), 0.1), torch.zeros(2, 2)])
+
+        projected = project_l2_delta(delta, 0.5, 1)
+
+        self.assertTrue(torch.allclose(projected[0], 0.25 * delta[0]))
+        self.assertTrue(torch.equal(projected[1:], delta[1:]))
+
+
 if __name__ == '__main__':
     unittest.main()

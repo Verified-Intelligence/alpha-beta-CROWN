@@ -9,7 +9,6 @@ general:
   sparse_interm: true  # Enable/disable sparse intermediate bounds.
   save_adv_example: false  # Save returned adversarial example in file.
   verify_onnxruntime_output: false  # Validate counterexamples with ONNXRuntime; fail if validation cannot run.
-  eval_adv_example: false  # Whether to validate the saved adversarial example.
   onnx_adv_example: false  # Whether to use the ONNX inference result for saving adversarial examples.
   show_adv_example: false  # Print the adversarial example.
   precompile_jit: false  # Precompile jit kernels to speed up after jit-wrapped functions, but will cost extra time at the beginning.
@@ -78,9 +77,10 @@ solver:
   crown:
     batch_size: 1000000000  # Batch size in batched CROWN.
     max_crown_size: 1000000000  # Max output size in CROWN (when there are too many output neurons, only part of them will be bounded by CROWN).
-    activation_bound_option: adaptive  # Options for specifying the way to initialize CROWN bounds for activations.
+    same_slope: false  # Require one shared lower and upper slope for supported nonlinear relaxations.
     compare_crown_with_ibp: false  # Compare CROWN bounds with IBP bounds given existing intermediate bounds.
   alpha-crown:
+    width_penalty: 0.0  # Weight of the intermediate interval widths in the alpha-CROWN loss of the root warm-up before SDP-CROWN. Ignored by plain alpha-CROWN and in BaB, whose intermediate bounds are fixed.
     alpha: true  # Disable/Enable alpha crown.
     lr_alpha: 0.1  # Learning rate for the optimizable parameter alpha in alpha-CROWN bound.
     iteration: 100  # Number of iterations for alpha-CROWN incomplete verifier.
@@ -93,6 +93,31 @@ solver:
     max_time: 1.0  # Maximum time for the initial bound optimization (relative to the total timeout).
     input_split_alpha_iteration: 5  # Number of alpha-CROWN iterations during input-split based branch and bound.
     input_split_lr_alpha: 0.05  # Learning rate for alpha-CROWN during input-split based branch and bound.
+  sdp-crown:
+    mode: ellipsoid  # Layer form: ellipsoid or affine-image.
+    ellipsoids:
+      kind: lipschitz  # First ellipsoid of each layer: generator (from the forward generator set) or lipschitz (a ball propagated with Lipschitz constants).
+      count: 1  # Number of ellipsoids per layer; the extra ones are added during the root call.
+    intermediate_bounds: fixed  # Intermediate bounds of the root call: fixed (from CROWN or alpha-CROWN) or recursive (computed layer by layer with SDP-CROWN).
+    constraints:
+      sectors: null  # Sectors per neuron; null uses the default of the activation.
+      quadratic_bounds: 0  # Quadratic lower/upper bound pairs per neuron (smooth activations).
+      linear_bounds: 0  # Extra linear lower/upper bound pairs per neuron (smooth activations).
+    optimizer: adam  # Optimizer of the multipliers: split-pdhg or adam.
+    affine_image_layers: null  # Layers (1-based) in the affine-image form in affine-image mode; null: all.
+    affine_image_intermediate: true  # Enable/disable the affine-image form for intermediate bounds.
+    perron_iterations: 0  # Power iterations for the scale of the affine image; 0 keeps the scale at 1.
+    learn_scale: true  # Enable/disable learning the scale of the affine image (affine-image mode, adam, no Perron iterations).
+    row_smoothing: 0.02  # Relative temperature smoothing the largest row of the affine-image term in adam steps; 0 disables it.
+    g_form: free  # Form of the ReLU coefficient g with adam: free or alpha-crown.
+    relu_upper_line: true  # Enable/disable the upper line of unstable ReLU neurons with adam.
+    iterations:
+      final: 10000  # Optimizer steps for the final bound of the root call.
+      intermediate: 2000  # Optimizer steps for each recursive intermediate bound.
+      child: 1000  # Optimizer steps for a branch-and-bound child.
+    child_max_time: 30.0  # Maximum time in seconds of SDP-CROWN for one batch of branch-and-bound domains.
+    intermediate_batch_size: 64  # Intermediate bounds optimized together by split-pdhg.
+    alpha_rounds: 0  # Rounds alternating alpha-CROWN and split-pdhg steps (smooth activations); 0 disables them.
   invprop:
     apply_output_constraints_to: []  # Includes the output constraint in the optimization of linear layers. Can be a comma separated list of layer types (e.g. "BoundLinear"), layer names (e.g. "/input.7") or "all". This will disable patch mode for listed conv layers. When set, --optimize_disjuncts_separately must be set, too, if the safety property uses a disjunction.
     tighten_input_bounds: false  # Tighten input bounds using output constraints. If set, --apply_output_constraints_to should contain "BoundInput" or the corresponding layer name.
@@ -176,7 +201,7 @@ bab:
     record_cplex_cut_to: null  # Path to CSV file for recording CPLEX cuts for replay. If specified, all cuts fetched from CPLEX will be saved. The batch ID will be automatically appended to the filename (e.g., cut_records.csv becomes cut_records_batch_0.csv). Pickle files will be saved in a folder next to the CSV file.
     read_cplex_cut_from: null  # Path to CSV file for reading CPLEX cuts for replay. If specified, cuts will be replayed from this CSV file instead of fetching from CPLEX. The batch ID will be automatically appended to the filename (e.g., cut_records.csv becomes cut_records_batch_0.csv).
     biccos:
-      enabled: false  # BICCOS z cuts from the Branch and Bound process.
+      enabled: false  # Infer cuts from zero-point ReLU splits. Active specification rows within each disjunct must share the same RHS.
       auto_param: true  # BICCOS auto start the mts and set parameters.
       drop_ratio: 0.5  # Neuron drop ratio parameter when using inferred cut and neuron influence score heuristic.
       max_infer_iter: 20  # After max_infer_iter iterations, we will stop inferencing cuts.

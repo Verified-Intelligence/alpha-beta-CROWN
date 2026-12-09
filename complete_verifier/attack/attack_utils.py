@@ -14,8 +14,6 @@
 #########################################################################
 
 import os
-import sys
-import subprocess
 import math
 import numpy as np
 import torch
@@ -29,6 +27,25 @@ from cex_validation import CEX_INPUT_TOLERANCE, CEX_OUTPUT_TOLERANCE
 from load_model import inference_onnx, Customized
 from auto_LiRPA import BoundedTensor
 from utils import unpad_to_list_of_tensors, expand_batch, assert_allowed_caller
+
+
+def l2_delta_norm(delta, feature_start_dim):
+    """Return one Euclidean norm for every leading attack coordinate."""
+    if not 0 < feature_start_dim < delta.ndim:
+        raise ValueError(
+            f"feature_start_dim={feature_start_dim} is invalid for a "
+            f"{delta.ndim}-dimensional delta.")
+    return delta.flatten(start_dim=feature_start_dim).norm(p=2, dim=-1)
+
+
+def project_l2_delta(delta, epsilon, feature_start_dim):
+    """Project attack perturbations onto the L2 ball of radius `epsilon` (one radius)."""
+    norm = l2_delta_norm(delta, feature_start_dim)
+    scale = torch.clamp(
+        float(epsilon) / norm.clamp_min(torch.finfo(delta.dtype).tiny), max=1.0)
+    return delta * scale.reshape(
+        *scale.shape, *([1] * (delta.ndim - scale.ndim)))
+
 
 class Stats:
     def __init__(self):
@@ -228,8 +245,6 @@ def check_and_save_cex(adv_input, adv_output, vnnlib, res_path, expected_verifie
 
     verified_status = expected_verified_status
     verified_success = True
-    saved_adv_example = False
-    metadata = getattr(vnnlib, "metadata", None)
 
     if not satisfies_open_constraints(adv_input, adv_output, vnnlib):
         print('WARNING: Counterexample does not satisfy open constraints.')
@@ -248,18 +263,10 @@ def check_and_save_cex(adv_input, adv_output, vnnlib, res_path, expected_verifie
             adv_saver(adv_input, adv_output, res_path, vnnlib=vnnlib)
             verified_status = expected_verified_status
             verified_success = True
-            saved_adv_example = True
         else:
             verified_status = 'unknown'
             verified_success = False
 
-    if arguments.Config['general']['eval_adv_example']:
-        if saved_adv_example:
-            _run_external_cex_validation(res_path, metadata)
-        else:
-            raise RuntimeError(
-                "External counterexample validation requires a saved "
-                "counterexample file.")
 
     if arguments.Config['general']['show_adv_example']:
         print('Adv example:')
@@ -409,27 +416,6 @@ def _vnnlib2_onnx_replay_counterexample_valid(adv_input, metadata):
     return True
 
 
-def _run_external_cex_validation(res_path, metadata=None):
-    if metadata is not None:
-        print(
-            'Skipping external counterexample validation: VNN-LIB 2.0 '
-            'assignment files are not supported by check_counterexample.py.')
-        return True
-
-    onnx_path = _onnx_path_for_validation('external counterexample validation')
-    vnnlib_path = arguments.Config['specification']['vnnlib_path']
-
-    if onnx_path is None:
-        return True
-
-    onnx_path = os.path.join(os.getcwd(), onnx_path)
-    vnnlib_path = os.path.join(os.getcwd(), vnnlib_path)
-    current_dir = os.path.dirname(__file__)
-    script_path = os.path.join(current_dir, '../', 'check_counterexample.py')
-
-    subprocess.run(
-        [sys.executable, script_path, onnx_path, vnnlib_path, res_path],
-        check=True)
 
 
 def is_valid_attack_counterexample(
@@ -863,14 +849,23 @@ def is_specification_vio(
 
     for i, box_spec in enumerate(box_spec_list):
         input_box, spec_list = box_spec
-        assert len(input_box) == len(x_list), f"input box len: {len(input_box)}, x_in len: {len(x_list)}"
+        if isinstance(input_box, dict):
+            # An Lp ball (X, eps, norm, ...): the verifier certifies the ball, without the
+            # data range.
+            center = torch.as_tensor(
+                input_box['X'], dtype=x_list.dtype, device=x_list.device).reshape(-1)
+            distance = torch.linalg.vector_norm(
+                x_list - center, ord=float(input_box['norm']))
+            inside_input_box = distance <= float(input_box['eps']) + tol
+        else:
+            assert len(input_box) == len(x_list), f"input box len: {len(input_box)}, x_in len: {len(x_list)}"
 
-        input_box_tensor = torch.tensor(input_box, dtype=x_list.dtype, device=x_list.device)
-        lb_tensor, ub_tensor = input_box_tensor[:, 0], input_box_tensor[:, 1]
+            input_box_tensor = torch.tensor(input_box, dtype=x_list.dtype, device=x_list.device)
+            lb_tensor, ub_tensor = input_box_tensor[:, 0], input_box_tensor[:, 1]
 
-        # The candidate must belong to this input box before its output specs
-        # can witness a violation.
-        inside_input_box = torch.all((x_list >= lb_tensor - tol) & (x_list <= ub_tensor + tol))
+            # The candidate must belong to this input box before its output specs
+            # can witness a violation.
+            inside_input_box = torch.all((x_list >= lb_tensor - tol) & (x_list <= ub_tensor + tol))
 
         if inside_input_box:
             # Check spec

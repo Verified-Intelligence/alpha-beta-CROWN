@@ -28,6 +28,7 @@ from input_split.branching_domains import (
     UnsortedInputDomainList,
     UnsortedMultiSpecInputDomainList,
 )
+from state.alpha import AlphaValueData
 
 
 # ============================================================================
@@ -226,6 +227,52 @@ class TestGetRemainingIndex(unittest.TestCase):
 
 class TestFilterVerifiedDomains(unittest.TestCase):
     """Tests for UnsortedInputDomainList.filter_verified_domains static method."""
+
+    def test_alpha_banks_follow_domain_selection(self):
+        """Empty banks and tensor batches follow the same retained domain indices."""
+        # Alpha uses [side, specification, batch, neuron], with distinct entries.
+        values = torch.arange(16, dtype=torch.float64).reshape(2, 1, 4, 2)
+        banks = (
+            ('empty', {}),
+            ('empty-layer', {'fixed': {}}),
+            ('populated', {'relu': {'final': values}}),
+            ('partially-empty', {'fixed': {}, 'relu': {
+                'final': values, 'intermediate': (values + 16).half()}}),
+        )
+        mixed_lb = torch.tensor([[-1.], [1.], [2.], [-2.]])
+        selections = (
+            ('filtered', mixed_lb, None, torch.tensor([0, 3])),
+            ('all', -torch.ones(4, 1), None, torch.arange(4)),
+            ('verified', torch.ones(4, 1), None, torch.empty(0, dtype=torch.long)),
+            ('requested', mixed_lb, torch.tensor([3, 0]), torch.tensor([3, 0])),
+        )
+        dm_l = torch.arange(4, dtype=torch.float32).reshape(4, 1)
+        dm_u = dm_l + 1
+        cs = (dm_l + 1).unsqueeze(-1)
+        threshold = torch.zeros(4, 1)
+        for container in (dict, AlphaValueData):
+            for bank_name, alpha in banks:
+                for selection, lb, requested, keep in selections:
+                    with self.subTest(container=container.__name__, bank=bank_name,
+                                      selection=selection):
+                        result = UnsortedInputDomainList.filter_verified_domains(
+                            4, lb, dm_l, dm_u, container(alpha), cs, threshold,
+                            remaining_index=requested, use_alpha=True)
+                        self.assertEqual(result[0], keep.numel())
+                        for actual, source in zip(
+                                (result[1], result[2], result[3], result[5], result[6]),
+                                (lb, dm_l, dm_u, cs, threshold)):
+                            torch.testing.assert_close(actual, source[keep])
+                        filtered_alpha = result[4]
+                        expected_layers = set(alpha) if keep.numel() else set()
+                        self.assertEqual(set(filtered_alpha), expected_layers)
+                        for layer in filtered_alpha:
+                            self.assertEqual(set(filtered_alpha[layer]), set(alpha[layer]))
+                            for start, original in alpha[layer].items():
+                                actual = filtered_alpha[layer][start]
+                                torch.testing.assert_close(actual, original[:, :, keep])
+                                self.assertEqual(actual.dtype, original.dtype)
+                                self.assertEqual(actual.device, original.device)
 
     def test_filters_verified_domains(self):
         """Test that verified domains are filtered out."""
@@ -1142,48 +1189,111 @@ class TestMultiSpecTopK(unittest.TestCase):
     """Tests for UnsortedMultiSpecInputDomainList.get_topk_indices method."""
 
     def test_topk_across_specs(self):
-        """Test get_topk_indices across multiple spec sizes."""
-        or_spec_size = torch.tensor([1, 2])
-        domain_list = UnsortedMultiSpecInputDomainList(
-            or_spec_size=or_spec_size,
-            input_shape=(4,),
-            output_dim=10,
-            storage_depth=10,
-            output_device='cpu'
+        """Top-k indices select boxes matching their margins across empty buckets."""
+        # Box lower endpoints identify domains, with the spec size in the tens
+        # digit. Each margin is max(lb - threshold) over the active AND constraints.
+        box_ids = torch.tensor([[30.], [20.], [21.], [10.]])
+        spec_sizes = torch.tensor([3, 2, 2, 1])
+        margins_by_id = {30: -4., 20: -1., 21: -2., 10: -10.}
+        # Filtered spec size, pick-out batch size, remaining box IDs worst-first.
+        cases = (
+            (None, 0, [10, 30, 21, 20]),
+            (3, 0, [10, 21, 20]),
+            (2, 0, [10, 30]),
+            (1, 0, [30, 21, 20]),
+            (None, 1, [10, 21, 20]),
+            (None, 2, [10, 30]),
         )
+        for filtered_spec, pickout_size, worst_first in cases:
+            with self.subTest(filtered_spec=filtered_spec, pickout_size=pickout_size):
+                domain_list = UnsortedMultiSpecInputDomainList(
+                    or_spec_size=torch.tensor([1, 2, 3]), input_shape=(1,),
+                    output_dim=1, storage_depth=1, output_device='cpu',
+                    use_split_idx=False)
+                lb = torch.tensor([
+                    [-4., -3., -5.], [-1., 0., -torch.inf],
+                    [-2., -1., -torch.inf], [-9., -torch.inf, -torch.inf]])
+                threshold = torch.ones(4, 3)
+                if filtered_spec is not None:
+                    lb[spec_sizes == filtered_spec, 0] = 2.
+                domain_list.add(
+                    lb, box_ids, box_ids + 1, {}, torch.ones(4, 3, 1),
+                    threshold, spec_sizes)
+                if pickout_size:
+                    # One domain exhausts the leading bucket; two exhaust the
+                    # middle bucket, which alone can fill that batch.
+                    domain_list.pick_out_batch(pickout_size, device='cpu')
 
-        # Add domains with spec_size=2 (lb around -5)
-        lb1 = torch.tensor([[-5.0, -4.0], [-6.0, -5.0]])
-        dm_l1 = torch.zeros(2, 4)
-        dm_u1 = torch.ones(2, 4)
-        cs1 = torch.randn(2, 2, 10)
-        threshold1 = torch.zeros(2, 2)
-        spec_sizes1 = torch.full((2,), 2)
-        split_idx1 = torch.zeros(2, 10, dtype=torch.long)
-
-        domain_list.add(lb1, dm_l1, dm_u1, {}, cs1, threshold1, spec_sizes1,
-                       split_idx=split_idx1, check_dm_lbs=False)
-
-        # Add domains with spec_size=1 (lb around -1)
-        lb2 = torch.tensor([[-1.0], [-2.0]])
-        dm_l2 = torch.zeros(2, 4)
-        dm_u2 = torch.ones(2, 4)
-        cs2 = torch.randn(2, 1, 10)
-        threshold2 = torch.zeros(2, 1)
-        spec_sizes2 = torch.full((2,), 1)
-        split_idx2 = torch.zeros(2, 10, dtype=torch.long)
-
-        domain_list.add(lb2, dm_l2, dm_u2, {}, cs2, threshold2, spec_sizes2,
-                       split_idx=split_idx2, check_dm_lbs=False)
-
-        # Get top 2 worst (smallest margins)
-        indices = domain_list.get_topk_indices(k=2, largest=False)
-
-        self.assertEqual(len(indices), 2)
+                self.assertEqual(len(domain_list), len(worst_first))
+                for largest in (False, True):
+                    ordered_ids = worst_first[::-1] if largest else worst_first
+                    for k in sorted({1, 2, len(ordered_ids)}):
+                        with self.subTest(largest=largest, k=k):
+                            indices, margins = domain_list.get_topk_indices(
+                                k, largest=largest, return_margin=True)
+                            torch.testing.assert_close(
+                                indices, domain_list.get_topk_indices(k, largest=largest))
+                            # These global indices address the boxes and margins
+                            # consumed by BaB reporting and PGD.
+                            lb_out, lower, upper, _, rhs, specs = domain_list[indices]
+                            expected_ids = torch.tensor(ordered_ids[:k])
+                            expected_margins = torch.tensor([
+                                margins_by_id[domain_id] for domain_id in ordered_ids[:k]])
+                            torch.testing.assert_close(lower[:, 0], expected_ids.float())
+                            torch.testing.assert_close(upper, lower + 1)
+                            torch.testing.assert_close(specs, expected_ids // 10)
+                            torch.testing.assert_close(margins, expected_margins)
+                            torch.testing.assert_close((lb_out - rhs).amax(dim=1), margins)
 
 
 class TestAlphaHandling(unittest.TestCase):
     """Tests for alpha parameter handling."""
+
+    def test_empty_alpha_survives_domain_queue_reuse(self):
+        """Single- and multi-spec queues retain domain metadata with empty alpha."""
+        # The middle domain is verified; the two survivors occupy different
+        # spec-size buckets. Unused specifications use the queue's padding values.
+        lb = torch.tensor([[-1., -2.], [1., -torch.inf], [-3., -torch.inf]])
+        dm_l = torch.tensor([[10.], [20.], [30.]])
+        dm_u = dm_l + 1
+        cs = torch.tensor([[[1.], [2.]], [[3.], [0.]], [[4.], [0.]]])
+        threshold = torch.tensor([[0., 0.], [0., torch.inf], [0., torch.inf]])
+        spec_sizes = torch.tensor([2, 1, 1])
+        split_idx = torch.zeros(3, 1, dtype=torch.long)
+        keep = torch.tensor([0, 2])
+        for multi_spec in (False, True):
+            for container in (dict, AlphaValueData):
+                for alpha in ({}, {'fixed': {}}):
+                    with self.subTest(multi_spec=multi_spec,
+                                      container=container.__name__, alpha=alpha):
+                        kwargs = {'storage_depth': 1, 'output_device': 'cpu',
+                                  'use_alpha': True}
+                        if multi_spec:
+                            domains = UnsortedMultiSpecInputDomainList(
+                                or_spec_size=torch.tensor([1, 2]), input_shape=(1,),
+                                output_dim=1, alpha_final_name='final', **kwargs)
+                        else:
+                            domains = UnsortedInputDomainList(**kwargs)
+                        for _ in range(2):
+                            filtered = UnsortedInputDomainList.filter_verified_domains(
+                                3, lb, dm_l, dm_u, container(alpha), cs, threshold,
+                                split_idx=split_idx, spec_sizes=spec_sizes, use_alpha=True)
+                            domains.add(
+                                filtered[1], filtered[2], filtered[3],
+                                container(filtered[4]), filtered[5], filtered[6],
+                                split_idx=filtered[10], spec_sizes=filtered[11])
+                            self.assertEqual(len(domains), 2)
+                            picked = domains.pick_out_batch(2)
+                            self.assertEqual(picked[0], alpha)
+                            for actual, source in zip(
+                                    picked[1:6], (lb, dm_l, dm_u, cs, threshold)):
+                                torch.testing.assert_close(actual, source[keep])
+                            self.assertIsNone(picked[6])
+                            expected_sizes = (spec_sizes[keep] if multi_spec
+                                              else torch.full((2,), 2))
+                            torch.testing.assert_close(picked[7], expected_sizes)
+                            torch.testing.assert_close(picked[8], split_idx[keep])
+                            self.assertEqual(len(domains), 0)
 
     def test_add_with_alpha(self):
         """Test adding domains with alpha parameters."""

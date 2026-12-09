@@ -26,6 +26,7 @@ The old LiRPANet.update_bounds is kept as a legacy with guarded calls.
 Where GPU workload should only live in update_bounds_core.
 """
 
+import time
 import torch
 from heuristics.decision_types import BatchFirstBranchingDecisions
 
@@ -48,10 +49,16 @@ from activation_split.return_types import (
     UpdateBoundPostReturn,
 )
 from activation_split.debug_utils import _check_mixed_precision_bound_soundness
+from activation_split.utils import all_nodes_split_mask
 
 
 if TYPE_CHECKING:
     from ..beta_CROWN_solver import LiRPANet
+
+
+def _use_sdp_crown_in_bab() -> bool:
+    """Whether child domains should run the SDP optimizer."""
+    return arguments.Config["solver"]["bound_prop_method"] == "sdp-crown"
 
 
 @torch.no_grad()
@@ -213,11 +220,16 @@ def update_bounds_core(
     prune_even_under_low_precision = bab_args["mixed_precision"][
         "prune_even_under_low_precision"]
     check_soundness = bab_args["mixed_precision"]["check_mixed_decision_bound_soundness"]
+    use_sdp_crown = _use_sdp_crown_in_bab()
     # alpha is always enabled for all current test suites.
     enable_alpha = True
     enable_beta = beta_args["beta"]
     iteration = beta_args["iteration"]
     enable_opt_interm_bounds = beta_args["enable_opt_interm_bounds"]
+    if use_sdp_crown:
+        # SDP-CROWN children keep the given intervals; their alpha is carried, not optimized.
+        fix_interm_bounds = True
+        enable_opt_interm_bounds = False
     get_upper_bound = bab_args["get_upper_bound"]
     branching_input_and_activation = bab_args["branching"]["branching_input_and_activation"]
     enable_cut = bab_args["cut"]["enabled"]
@@ -277,7 +289,7 @@ def update_bounds_core(
         net.timer.start("set_cut_params")
         if net.net.cut_used:
             iteration = net.set_cut_params(
-                batch_size, batch_size, d.get("split_history", None)
+                batch_size, batch_size, d.get("split_history"), num_specs=c.size(1)
             )
         net.timer.add("set_cut_params")
         # here to handle the case where the split node happen to be in the cut constraint !!!
@@ -310,6 +322,33 @@ def update_bounds_core(
         }
     )
     net.set_crown_bound_opts("beta")
+    if use_sdp_crown:
+        # SDP-CROWN on top of the beta options (enable_beta_crown is kept).
+        net.set_crown_bound_opts("sdp")
+        # Cap the child time by the remaining BaB time: the deadline is checked only between rounds.
+        sdp_max_time = float(arguments.Config["solver"]["sdp-crown"]["child_max_time"])
+        bab_deadline = getattr(net, "bab_deadline", None)
+        if bab_deadline is not None:
+            time_left = bab_deadline - time.time()
+            if time_left < sdp_max_time:
+                print(
+                    f"Capping SDP child max_time from {sdp_max_time} to "
+                    f"{max(0.0, time_left):.1f}s of remaining global timeout."
+                )
+                sdp_max_time = max(0.0, time_left)
+        net.net.set_bound_opts({"optimize_bound_args": {
+            # Children reuse the parent's intervals, narrowed only on the split neuron.
+            "fix_interm_bounds": fix_interm_bounds,
+            # The SDP optimizers do not optimize alpha in a child.
+            "enable_alpha_crown": False,
+            "lr_alpha": beta_args["lr_alpha"],
+            # Domain pruning for children only, as on the beta path (off for the root bound).
+            "pruning_in_iteration": bab_args["pruning_in_iteration"],
+            "pruning_in_iteration_threshold":
+                bab_args["pruning_in_iteration_ratio"],
+            "max_time": sdp_max_time,
+        }})
+        net.set_split_continue_opts()
 
     # we need A matrix to construct adv example
     temp_return_A = get_upper_bound or branching_input_and_activation
@@ -320,7 +359,7 @@ def update_bounds_core(
 
     if fix_interm_bounds:
         reference_bounds = {}
-        for name in net.alpha_start_nodes:
+        for name in (() if use_sdp_crown else net.alpha_start_nodes):
             if name in interm_bounds:
                 reference_bounds[name] = interm_bounds[name]
                 interm_bounds.pop(name)
@@ -455,9 +494,7 @@ def update_bounds_core(
     net.timer.start("extract")
 
     if not net.solver_model_initialized:
-        if all_node_split_LP and torch.any(
-            torch.tensor(d["depths"]) == net.tot_ambi_nodes
-        ):
+        if all_node_split_LP and all_nodes_split_mask(net, d["depths"]).any():
             net.initialize_lp_solver_for_bab()
             net.solver_model_initialized = True
 

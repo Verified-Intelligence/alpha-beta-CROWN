@@ -17,8 +17,10 @@ import os
 import sys
 import unittest
 from unittest.mock import MagicMock, patch, PropertyMock
+from types import SimpleNamespace
 import math
 
+import pytest
 import torch
 
 # Add complete_verifier to path
@@ -279,6 +281,81 @@ class TestInitialDomainClipping(unittest.TestCase):
         self.assertEqual(result, 'safe')
         self.assertEqual(visited, 1)
         mock_batch_verification.assert_not_called()
+
+
+@pytest.mark.parametrize('reordered', (False, True), ids=('normal', 'reordered'))
+@pytest.mark.parametrize('clipping', (False, True), ids=('unclipped', 'clipped'))
+def test_input_bab_without_root_coefficients(monkeypatch, reordered, clipping):
+    """Coefficient-free input domains use geometry; clipping requires affine data."""
+    from auto_LiRPA import BoundedTensor, PerturbationLpNorm
+    from input_split.batch_branch_and_bound import input_bab_parallel
+
+    config = _setup_mock_config()
+    config['solver']['batch_size'] = 1
+    config['solver']['min_batch_size_ratio'] = 1.
+    config['bab']['branching']['input_split']['reorder_bab'] = reordered
+    config['bab']['branching']['input_split']['compare_with_old_bounds'] = False
+    config['bab']['clip_n_verify']['clip_input_domain']['enabled'] = clipping
+    monkeypatch.setattr(arguments, 'Config', config)
+    lower = torch.tensor([[-1., -3.]])
+    upper = -lower
+    x = BoundedTensor(
+        torch.zeros_like(lower), PerturbationLpNorm(x_L=lower, x_U=upper))
+
+    def bound_domains(dm_l, dm_u, dm_lb, return_A, return_b, **_kwargs):
+        # Child solves return tighter concrete bounds and skip old-bound reuse.
+        assert dm_lb is None
+        assert not return_A and not return_b
+        # Both BaB orders first bisect the longest edge, the second coordinate.
+        order = dm_l[:, 1].argsort()
+        expected_lower = torch.tensor([[-1., -3.], [-1., 0.]])
+        torch.testing.assert_close(dm_l[order], expected_lower)
+        torch.testing.assert_close(dm_u[order], expected_lower + torch.tensor([2., 3.]))
+        return torch.full((len(dm_l), 1), -1.), {}, None, None
+
+    net = SimpleNamespace(
+        device='cpu',
+        net=SimpleNamespace(input_name=['input'], get_splittable_activations=lambda: []),
+        get_lower_bound_naive=bound_domains)
+    bab_kwargs = dict(
+        net=net, x=x, c=torch.ones(1, 1, 1), rhs=torch.zeros(1, 1),
+        or_spec_size=torch.tensor([1]),
+        reference_dict={'global_lb': torch.tensor([[-2.]]), 'lA': {}},
+        max_iterations=1)
+
+    if clipping:
+        with pytest.raises(ValueError, match='clipping requires input coefficients'):
+            input_bab_parallel(**bab_kwargs)
+        return
+
+    lower_bound, visited, result = input_bab_parallel(**bab_kwargs)
+    torch.testing.assert_close(lower_bound, torch.tensor(-1.))
+    assert visited == 3
+    assert result == 'unknown'
+
+
+def test_input_bab_dispatches_to_active_extension(monkeypatch):
+    from auto_LiRPA import BoundedTensor, PerturbationLpNorm
+    from input_split.batch_branch_and_bound import input_bab_parallel
+
+    cfg = _setup_mock_config()
+    monkeypatch.setattr(arguments, 'Config', cfg)
+    lo, hi = torch.zeros(1, 1), torch.ones(1, 1)
+    x = BoundedTensor(lo, PerturbationLpNorm(x_L=lo, x_U=hi))
+
+    def solve(net, batch, c, rhs, or_spec_size, *, timeout, return_domains, **kwargs):
+        assert batch is x
+        assert timeout == 2. and return_domains
+        return -1., 1, 'unknown'
+
+    cfg.register_extension('example', lambda handler: None,
+                           {'input_bab': solve},
+                           lambda handler: True)
+    with cfg.activated('example'):
+        result = input_bab_parallel(
+            None, x, torch.ones(1, 1, 1), lo, torch.ones(1, dtype=torch.long),
+            timeout=2., return_domains=True)
+    assert result == (-1., 1, 'unknown')
 
 
 if __name__ == '__main__':

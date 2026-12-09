@@ -84,9 +84,6 @@ def parse_args():
                         help='RESULTS_FILE')
     parser.add_argument("TIMEOUT", type=float, default=180,
                         help='timeout for one property')
-    parser.add_argument("--DEBUG", action='store_true',
-                        help='whether to run in debug mode '
-                             '(checking saved adv example)')
     parser.add_argument("--PREPARE", action='store_true',
                         help='whether in preparation phase')
     parser.add_argument("--NOPGD", action='store_true',
@@ -143,9 +140,6 @@ def build_command(args):
         # for alpha-CROWN.
         cmd += " --bound_prop_method crown --apply_output_constraints_to"
 
-    # verify the adv example everytime it's saved
-    if args.DEBUG:
-        cmd += " --eval_adv_example"
 
     # do not use pdg attack during verification
     if args.NOPGD:

@@ -51,6 +51,37 @@ def teardown_module():
     arguments.Config = original_config
 
 
+def test_activation_bab_passes_disjunct_width_to_biccos(monkeypatch):
+    """BICCOS receives each disjunct's real width alongside the padded bounds."""
+    from types import SimpleNamespace
+
+    import arguments
+    from auto_LiRPA import BoundedTensor, PerturbationLpNorm
+    from complete_verifier_func import bab
+    from specifications import BatchedSpecs
+
+    monkeypatch.setitem(arguments.Config['general'], 'store_all_specs_on_cpu', True)
+    monkeypatch.setitem(arguments.Config['bab']['cut'], 'enabled', True)
+    monkeypatch.setitem(arguments.Config['bab']['cut'], 'cplex_cuts', False)
+    monkeypatch.setitem(arguments.Config['bab']['cut']['biccos'], 'enabled', True)
+    c = torch.tensor([[[1.], [0.]], [[1.], [-1.]]])
+    rhs = torch.tensor([[0., torch.inf], [0., 0.]])
+    sizes = torch.tensor([1, 2])
+    x = BoundedTensor(torch.zeros(2, 1), PerturbationLpNorm(
+        x_L=-torch.ones(2, 1), x_U=torch.ones(2, 1)))
+    specs = BatchedSpecs(2, x, c, rhs, sizes, same_x_range=True, same_or_spec_size=False)
+    verifier = SimpleNamespace(vnnlib_handler=SimpleNamespace(all_specs=specs, vnnlib=[]))
+    net = SimpleNamespace(device='cpu', net=lambda x: x, processes=None)
+
+    with patch('complete_verifier_func.general_bab', return_value=(0., 0, 'safe')) as run_bab:
+        assert bab(verifier, reference_dict={'model': net}) == [0., 0, 'safe']
+
+    assert [call.kwargs['num_specs'] for call in run_bab.call_args_list] == [1, 2]
+    for i, call in enumerate(run_bab.call_args_list):
+        torch.testing.assert_close(call.args[2], c[i:i + 1])
+        torch.testing.assert_close(call.args[3], rhs[i:i + 1])
+
+
 class TestPrepareForActBab(unittest.TestCase):
     """Tests for the prepare_for_act_bab function."""
 

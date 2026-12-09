@@ -25,8 +25,12 @@ import arguments
 
 class HugeTensorAllocator:
     """
-    Cross-platform hugepage tensor allocation utility.
-    Provides memory-aligned tensor allocation with hugepage support where available.
+    Allocate CPU tensors whose backing memory is owned by PyTorch.
+
+    Supported allocations of at least one hugepage have ALIGN_SIZE-aligned
+    data and receive a transparent-hugepage hint. Smaller allocations use
+    ordinary tensors. Views keep the allocation alive until their last owner
+    releases it.
     """
     # Constants
     MADV_HUGEPAGE = 14  # Linux-specific huge page hint
@@ -109,77 +113,41 @@ class HugeTensorAllocator:
             pin_memory: Whether to lock the memory in RAM
 
         Returns:
-            A torch.Tensor using the allocated memory
+            A contiguous CPU tensor owning or sharing PyTorch-managed memory.
         """
         # If hugepages are not supported or disabled, fall back to regular PyTorch allocation
         if not cls.is_supported():
-            return torch.empty(shape, dtype=dtype, pin_memory=pin_memory)
+            return torch.empty(shape, dtype=dtype, device='cpu', pin_memory=pin_memory)
 
         total_size = math.prod(shape)
         size_bytes = total_size * dtype.itemsize
-        # Handle empty tensor case
-        if size_bytes == 0:
-            return torch.empty(shape, dtype=dtype)
+        # Sub-page buffers use ordinary allocations, including empty tensors.
+        if size_bytes < cls.ALIGN_SIZE:
+            return torch.empty(shape, dtype=dtype, device='cpu', pin_memory=pin_memory)
         # Calculate aligned size
         aligned_size = ((size_bytes + cls.ALIGN_SIZE - 1) // 
                        cls.ALIGN_SIZE) * cls.ALIGN_SIZE
-        # Allocate aligned memory
         try:
             libc = cls._libc
-            # Setup calling arguments
-            libc.aligned_alloc.restype = ctypes.c_void_p
-            libc.aligned_alloc.argtypes = [ctypes.c_size_t, ctypes.c_size_t]
-            # Allocate aligned memory
-            buffer_ptr = libc.aligned_alloc(cls.ALIGN_SIZE, aligned_size)
-            if not buffer_ptr:
-                raise MemoryError("Failed to allocate aligned memory")
+            # The aligned slice shares the raw tensor's allocation. Returned
+            # tensors and their views retain that allocation across buffer
+            # replacement and destruction of the TensorStorage object.
+            raw = torch.empty(aligned_size + cls.ALIGN_SIZE, dtype=torch.uint8,
+                              device='cpu', pin_memory=pin_memory)
+            offset = (-raw.data_ptr()) % cls.ALIGN_SIZE
+            aligned = raw[offset:offset + aligned_size]
             # Try to use hugepages
             libc.madvise.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int]
-            libc.madvise(buffer_ptr, aligned_size, ctypes.c_int(cls.MADV_HUGEPAGE))
-            # Pin memory if requested
-            if pin_memory and hasattr(libc, 'mlock'):
-                libc.mlock.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
-                libc.mlock(buffer_ptr, aligned_size)
-            # Create a Python buffer with this memory address
-            wrapped_buffer_ptr = (ctypes.c_byte * size_bytes).from_address(buffer_ptr)
-            # Create a tensor with this buffer
-            tensor = torch.frombuffer(wrapped_buffer_ptr, dtype=dtype).view(shape)
-            # Store the pointer for later freeing
-            tensor._buffer_ptr = buffer_ptr
-
-            return tensor
+            libc.madvise(ctypes.c_void_p(aligned.data_ptr()), aligned_size,
+                         ctypes.c_int(cls.MADV_HUGEPAGE))
+            return aligned[:size_bytes].view(dtype).view(shape)
 
         except Exception as e:
             # Print the full traceback
             traceback.print_exc()
             # Fall back to regular PyTorch allocation
             warnings.warn(f"HugeTensor allocation failed ({str(e)}). Falling back to regular allocation.")
-            return torch.empty(shape, dtype=dtype, pin_memory=pin_memory)
-
-    @classmethod
-    def free(cls, tensor_or_ptr):
-        """
-        Free memory allocated by allocate.
-
-        Args:
-            tensor_or_ptr: Either a tensor created by allocate or a memory address
-        """
-        # Get the pointer from tensor if needed
-        if isinstance(tensor_or_ptr, torch.Tensor):
-            if not hasattr(tensor_or_ptr, '_buffer_ptr'):
-                return  # Not a hugetensor, nothing to free
-            ptr = tensor_or_ptr._buffer_ptr
-        else:
-            ptr = tensor_or_ptr
-        if ptr is None:
-            return
-        try:
-            libc = cls._libc
-            libc.free.argtypes = [ctypes.c_void_p]
-            libc.free(ptr)
-
-        except Exception as e:
-            warnings.warn(f"Error freeing hugetensor memory: {str(e)}")
+            return torch.empty(shape, dtype=dtype, device='cpu', pin_memory=pin_memory)
 
 # Initialize the class variables when the module is imported
 HugeTensorAllocator._hugepages_supported = HugeTensorAllocator._check_support()
@@ -199,9 +167,10 @@ class TensorStorage(ABC):
         full_shape only describes a shape.
         initial_size is the initial size of the storage. It will go up exponentially until reaching a batch size of "switching_size".
         switching_size is the point where exponential growth changes to linear growth.
-        device is storage device, and for CPU memory it will be pinned.
+        device is the storage device; CPU buffers use pageable memory.
         concat_dim is the axis of batch dimension (default is 0).
-        use_hugepage sets allocated storage to 2MB aligned memory address.
+        use_hugepage requests 2MB alignment and a hugepage hint for CPU buffers
+        of at least 2MB when CUDA and hugepage support are available.
         """
         if isinstance(full_shape, torch.Tensor):
             data = full_shape
@@ -221,7 +190,6 @@ class TensorStorage(ABC):
         else:
             self.use_hugepage = use_hugepage
         self._storage = self._allocate(initial_size)
-        self._buffer_ptr = 0
 
         if data is not None:
             self.append(data)
@@ -229,28 +197,11 @@ class TensorStorage(ABC):
     def _allocate(self, new_size):
         allocate_shape = self.shape.copy()
         allocate_shape[self.concat_dim] = new_size
-        total_size = math.prod(allocate_shape)
-        if self.device == 'cpu' and torch.cuda.is_available():
-            if not self.use_hugepage:
-                # Pin CPU memory if cuda is available.
-                return torch.empty(allocate_shape, dtype=self.dtype, device=self.device, pin_memory=False)
-            if total_size != 0:
-                # Allocate storage tensor with hugepages.
-                tensor = HugeTensorAllocator.allocate(allocate_shape, self.dtype, pin_memory=False)
-                self._buffer_ptr = tensor.data_ptr()
-            else:
-                # Create a zero-sized tensor.
-                tensor = torch.empty(allocate_shape, dtype=self.dtype, device=self.device)
-            return tensor
-        else:
-            return torch.empty(allocate_shape, dtype=self.dtype, device=self.device)
-
-    def _deallocate(self):
-        # For zero-sized tensor, aligned memory was not allocated even if self.use_hugepage is True.
-        if self.use_hugepage and self._storage.numel() != 0:
-            HugeTensorAllocator.free(self._storage)
-        del self._storage
-        self._storage = None
+        if (self.device == 'cpu' and torch.cuda.is_available()
+                and self.use_hugepage):
+            return HugeTensorAllocator.allocate(
+                allocate_shape, self.dtype, pin_memory=False)
+        return torch.empty(allocate_shape, dtype=self.dtype, device=self.device)
 
     def _get_new_size(self, request_size):
         """Compute new size of storage given the current request."""
@@ -320,8 +271,7 @@ class StackTensorStorage(TensorStorage):
             new_tensor = self._allocate(new_size)
             new_tensor.narrow(dim=self.concat_dim, start=0, length=self.num_used).copy_(
                 self._storage.narrow(dim=self.concat_dim, start=0, length=self.num_used))
-            # And then remove the old storage object.
-            self._deallocate()
+            # Outstanding views retain the previous buffer's allocation.
             self._storage = new_tensor
         self._storage.narrow(self.concat_dim, self.num_used, appended_tensor.size(self.concat_dim)).copy_(appended_tensor)
         self.num_used += appended_tensor.size(self.concat_dim)

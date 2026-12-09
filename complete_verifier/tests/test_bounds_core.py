@@ -21,6 +21,7 @@ import time
 import torch
 import numpy as np
 import multiprocessing
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch, PropertyMock, Mock
 
 # Add parent directory to path for imports
@@ -1062,6 +1063,50 @@ class TestCopyModel:
         result = copy_model(mock_model, basis=True)
 
         assert result == mock_copied
+
+
+@pytest.mark.parametrize('relu_graph', [False, True])
+def test_all_node_lp_selects_only_exhausted_relu_domains(monkeypatch, relu_graph):
+    """Partial and nonlinear domains retain their bounds instead of entering the phase LP."""
+    import lp_mip_solver.bounds_core as bounds_core
+
+    monkeypatch.setattr(bounds_core.arguments, 'Config', {
+        'solver': {'mip': {'parallel_solvers': 1}},
+        'bab': {'cut': {'enabled': False}},
+    })
+    for name in ('termination_flag_lp', 'multiprocess_lp_model', 'input_name'):
+        monkeypatch.setattr(bounds_core, name, None, raising=False)
+    monkeypatch.setattr(bounds_core.multiprocessing, 'Value',
+                        lambda *_args: SimpleNamespace(value=0))
+    model = MagicMock()
+    model.final_node.return_value.solver_vars = []
+    net = SimpleNamespace(
+        split_depth_is_finite=relu_graph, tot_ambi_nodes=1, net=model,
+        pre_relu_layer_names=[], relu_layer_names=[], input_name=['input'],
+        final_name='out', split_nodes=[])
+    lower, upper = torch.full((3, 1), -1.), torch.ones(3, 1)
+    bounds = SimpleNamespace(to_complete_init_bounds=lambda *_args: (
+        {'out': lower}, {'out': upper}))
+    pool = MagicMock()
+    pool.__enter__.return_value = pool
+    selected = []
+
+    def verify_domains(_worker, domains):
+        selected.extend(domain[-1] for domain in domains)
+        return [('safe', domain[-1], 1., None) for domain in domains]
+
+    pool.map.side_effect = verify_domains
+    monkeypatch.setattr(bounds_core.multiprocessing, 'Pool', lambda *_args: pool)
+    unsafe = bounds_core.batch_verification_all_node_split_LP(
+        net, {'depths': [0, 1, 2], 'thresholds': torch.zeros(3, 1),
+              'lower_bounds': {}, 'upper_bounds': {}, 'history': [{}, {}, {}]},
+        {'lower_bounds': {'out': lower}, 'upper_bounds': {'out': upper}}, {},
+        SimpleNamespace(), working_interm_info=bounds)
+
+    assert unsafe is False
+    assert selected == ([1, 2] if relu_graph else [])
+    expected = [[-1.], [1.], [1.]] if relu_graph else [[-1.], [-1.], [-1.]]
+    torch.testing.assert_close(lower, lower.new_tensor(expected))
 
 
 class TestHandleGurobiError:

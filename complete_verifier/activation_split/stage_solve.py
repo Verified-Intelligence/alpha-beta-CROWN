@@ -17,11 +17,11 @@ from auto_LiRPA.utils import multi_spec_keep_func_all
 from activation_split.protocols import PreprocessPacket, SolvePacket
 from activation_split.stage_arguments import SolveConstArguments, SolveMutableArguments
 from activation_split.update_bounds_phases import update_bounds_core
+from activation_split.utils import all_nodes_split_mask
 import arguments
 
 from cuts.cut_utils import fetch_cut_from_cplex, cplex_update_general_beta
 from lp_mip_solver import batch_verification_all_node_split_LP
-import torch
 
 
 def branch_and_bound_solve(
@@ -97,9 +97,9 @@ def branch_and_bound_solve(
     )
 
     # ============ Determine all_node_split status for early exit ============
-    all_node_split_flag = torch.any(
-        torch.tensor(prePacket.preResults.d_dict["depths"]) == net.tot_ambi_nodes
-    )
+    all_node_split_flag = all_nodes_split_mask(
+        net, prePacket.preResults.d_dict["depths"]
+    ).any()
 
     # early exits
     if solver_args["beta-crown"]["all_node_split_LP"] and all_node_split_flag:
@@ -144,6 +144,14 @@ def branch_and_bound_solve(
         early_exit_status = "all_node_split_unknown"
     else:
         early_exit_status = "normal_exit"
+
+    # Zero-depth decisions exhaust the batch's candidates. LP refinement may
+    # already have verified every domain before this decision is consumed.
+    if (early_exit_status == "normal_exit"
+            and coreResults.branching_decision.split_depth == 0
+            and not stop_func(prePacket.preResults.d_dict["thresholds"])(coreResults.lb).all()):
+        print("No branching candidates remain for an unverified domain.")
+        early_exit_status = "all_node_split_unknown"
 
     # Return results and early exit status.
     return SolvePacket(

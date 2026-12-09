@@ -39,6 +39,7 @@ from prune import prune_alphas
 import arguments
 from state import WorkingIntermBoundsInfo
 from activation_split.update_bounds_phases import update_bounds_pre, update_bounds_core, update_bounds_post
+from activation_split.utils import all_nodes_split_mask
 
 
 def deprecated(message: str):
@@ -168,16 +169,14 @@ def split_domain(
         branching_decision = _branching_decision.branching_decision
         branching_points = _branching_decision.branching_points
         split_depth = _branching_decision.split_depth
-        # note: this condition is practically identical to
-        # any(d["depths"] == net.tot_ambi_nodes).
-        # compute_branching_decisions will return an empty
-        # decision if any(d["depths"] == net.tot_ambi_nodes) met.
+        # An empty heuristic result exhausts this batch's available candidates.
         if len(branching_decision) == 0:
             print("all nodes are split!!")
             print(f"{stats.visited} domains visited")
             stats.all_node_split = True
             stats.all_split_result = "unknown"
-            if not solver_args["beta-crown"]["all_node_split_LP"]:
+            if (not solver_args["beta-crown"]["all_node_split_LP"]
+                    or not all_nodes_split_mask(net, d["depths"]).any()):
                 global_lb = d["global_lb"][0] - d["thresholds"][0]
                 for i in range(1, len(d["global_lb"])):
                     if max(d["global_lb"][i] - d["thresholds"][i]) <= max(global_lb):
@@ -272,9 +271,8 @@ def split_domain(
 
     stats.timer.add("solve")
 
-    if solver_args["beta-crown"]["all_node_split_LP"] and torch.any(
-        torch.tensor(d["depths"]) == net.tot_ambi_nodes
-    ):
+    if (solver_args["beta-crown"]["all_node_split_LP"]
+            and all_nodes_split_mask(net, d["depths"]).any()):
         assert net.solver_model_initialized, "already built in update_bounds_core"
         # FIXME build_history_and_set_bounds doesn't return correct split
         # (just dummy elements) when split_depth > 1
@@ -294,14 +292,17 @@ def split_domain(
             stats.all_split_result = "unsafe"
             return torch.inf
 
-    # handle all_node_split case while all_node_split_LP is False.
+    # Exhausted candidates with unresolved bounds terminate before reinsertion.
     if (
-        (not solver_args["beta-crown"]["all_node_split_LP"])
-        and enable_decision_precompute
-        and torch.any(torch.tensor(d["depths"]) == net.tot_ambi_nodes)
+        enable_decision_precompute
+        and (
+            (not solver_args["beta-crown"]["all_node_split_LP"]
+             and all_nodes_split_mask(net, d["depths"]).any())
+            or (coreResults.branching_decision.split_depth == 0
+                and not stop_func(d["thresholds"])(ret["lower_bounds"][net.final_name]).all())
+        )
     ):
-        # Handle all nodes are split before inserting domains to domain list
-        print("all nodes are split!!")
+        print("No branching candidates remain for an unverified domain.")
         print(f"{stats.visited} domains visited")
         stats.all_node_split = True
         stats.all_split_result = "unknown"

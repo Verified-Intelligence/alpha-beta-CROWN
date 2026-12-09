@@ -15,7 +15,23 @@
 import numpy as np
 import torch.nn.functional as F
 
+import arguments
+from attack.attack_utils import _save_vnnlib1_assignment
+from load_model import inference_onnx
 from utils import assert_allowed_caller
+
+
+def customized_nhwc_saver(adv_input, adv_output, res_path, vnnlib=None):
+    """Save NCHW verifier inputs in the original ONNX model's NHWC order."""
+    if not assert_allowed_caller(["check_and_save_cex"]):
+        raise RuntimeError(
+            "Adversarial example savers must be called through "
+            "check_and_save_cex().")
+    adv_input = adv_input.permute(0, 2, 3, 1).detach().cpu().numpy()
+    adv_output = adv_output.detach().cpu().numpy()
+    if arguments.Config['general']['onnx_adv_example']:
+        adv_output = inference_onnx(arguments.Config['model']['onnx_path'], adv_input)
+    _save_vnnlib1_assignment(adv_input.flatten(), adv_output.flatten(), res_path)
 
 
 def customized_gtrsb_saver(adv_example, adv_output, res_path, vnnlib=None):

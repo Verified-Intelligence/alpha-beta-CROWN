@@ -127,7 +127,6 @@ complete_verifier/tests/
 | `test_bab.py` | Branch and bound tests |
 | `test_beta_CROWN_solver.py` | Beta-CROWN solver tests |
 | `test_branching_domains.py` | Branching domain logic tests |
-| `test_check_counterexample.py` | Counterexample validation tests |
 | `test_complete_verifier_func.py` | Complete verification function tests |
 | `test_data_utils.py` | Data utility tests |
 | `test_domain_clipper.py` | Domain clipping tests |

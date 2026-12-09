@@ -16,6 +16,7 @@
 import os
 import sys
 import tempfile
+from threading import Lock
 import unittest
 
 import torch
@@ -253,6 +254,58 @@ class TestDefaultValues(unittest.TestCase):
         handler = ConfigHandler()
         handler.parse_config(args=[], verbose=False)
         self.assertEqual(handler['general']['complete_verifier'], 'bab')
+
+
+class TestConfigExtensionScope(unittest.TestCase):
+    def test_nested_activation_restores_options_and_preserves_callback_owner(self):
+        class Owner:
+            def __init__(self):
+                self.lock = Lock()
+
+            def callback(self):
+                return self
+
+        cfg = ConfigHandler()
+        cfg.parse_config(['--seed', '123'], verbose=False)
+        owner = Owner()
+
+        def add_options(handler):
+            handler.add_argument('--example_extension', action='store_true',
+                                 help='Enable an example extension.',
+                                 hierarchy=['example', 'enabled'])
+
+        cfg.register_extension('example', add_options, {'build': owner.callback},
+                               lambda handler: handler['example']['enabled'])
+        self.assertIsNone(cfg.hook('build'))
+        self.assertNotIn('example_extension', cfg.default_args)
+        with cfg.activated('example'):
+            self.assertEqual(cfg['general']['seed'], 123)
+            self.assertIsNone(cfg.hook('build'))
+            cfg.parse_config(['--example_extension', '--seed', '456'], verbose=False)
+            with self.assertRaisesRegex(RuntimeError, 'inner scope'):
+                with cfg.activated('example'):
+                    cfg['general']['seed'] = 789
+                    raise RuntimeError('inner scope')
+            self.assertEqual(cfg['general']['seed'], 456)
+            self.assertIs(cfg.hook('build')(), owner)
+        self.assertEqual(cfg['general']['seed'], 123)
+        self.assertIsNone(cfg.hook('build'))
+        self.assertNotIn('example_extension', cfg.default_args)
+
+    def test_failed_activation_restores_parser(self):
+        def broken(handler):
+            handler.add_argument('--temporary', default=1,
+                                 help='Add a temporary test option.',
+                                 hierarchy=['temporary'])
+            raise RuntimeError('activation failed')
+
+        cfg = ConfigHandler()
+        cfg.register_extension('example', broken, {}, lambda handler: True)
+        with self.assertRaisesRegex(RuntimeError, 'activation failed'):
+            with cfg.activated('example'):
+                self.fail('Activation must succeed before entering the scope.')
+        with self.assertRaises(SystemExit):
+            cfg.parse_config(['--temporary', '2'], verbose=False)
 
 
 if __name__ == '__main__':

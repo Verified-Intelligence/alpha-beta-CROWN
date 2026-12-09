@@ -736,6 +736,55 @@ class TestPgdAttackWithGeneralSpecs(unittest.TestCase):
         self.assertIsNotNone(result)
 
 
+class TestPgdAttackWithL2Ball(unittest.TestCase):
+    """Tests for pgd_attack_with_general_specs with an L2 ball (l2_epsilon)."""
+
+    def setUp(self):
+        """Set up common test fixtures."""
+        self.batch_size = 2
+        self.num_or = 2
+        self.input_shape = (3, 4, 4)
+        self.num_output = 5
+        self.or_spec_size = torch.tensor([2, 2])
+        self.num_spec = 4
+        self.eps = 0.1
+
+        self.model = nn.Sequential(nn.Flatten(), nn.Linear(48, self.num_output))
+
+    def run_attack(self, X, num_restarts, pgd_steps):
+        """Run the L2 attack in the box X +- eps, as attack_with_general_specs passes it."""
+        from attack.general_spec_attack import pgd_attack_with_general_specs
+        C_mat = torch.randn(self.batch_size, self.num_spec, self.num_output)
+        rhs_mat = torch.randn(self.batch_size, self.num_spec)
+        return pgd_attack_with_general_specs(
+            self.model, X, X - self.eps, X + self.eps, C_mat, rhs_mat,
+            self.or_spec_size, alpha=1.0, initialization='uniform',
+            num_restarts=num_restarts, pgd_steps=pgd_steps, l2_epsilon=self.eps
+        )
+
+    @patch('builtins.print')
+    @patch('arguments.Config', STANDARD_ATTACK_CONFIG)
+    def test_iterates_stay_in_the_ball(self, mock_print):
+        """The uniform start (in the box) and steps of 10 eps are projected onto the ball."""
+        X = torch.rand(self.batch_size, self.num_or, *self.input_shape)
+
+        result = self.run_attack(X, num_restarts=2, pgd_steps=3)
+
+        distance = (result.adv_input_per_or - X).flatten(start_dim=2).norm(dim=-1)
+        self.assertTrue((distance <= self.eps * (1 + 1e-5)).all())
+
+    @patch('builtins.print')
+    @patch('arguments.Config', STANDARD_ATTACK_CONFIG)
+    def test_first_restart_starts_at_x(self, mock_print):
+        """Restart 0 starts at X: with a zero gradient it stays there."""
+        nn.init.zeros_(self.model[1].weight)
+        X = torch.rand(self.batch_size, self.num_or, *self.input_shape)
+
+        result = self.run_attack(X, num_restarts=1, pgd_steps=2)
+
+        self.assertTrue(torch.equal(result.adv_input_per_or, X))
+
+
 class TestPgdAttackWithOSIInitialization(unittest.TestCase):
     """Tests for OSI initialization in pgd_attack_with_general_specs."""
 

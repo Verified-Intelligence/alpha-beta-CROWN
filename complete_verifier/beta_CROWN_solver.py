@@ -24,6 +24,7 @@ import warnings
 
 from auto_LiRPA import BoundedModule, BoundedTensor
 from auto_LiRPA.bound_ops import BoundRelu, BoundInput
+from auto_LiRPA.sdp.activation import has_split_basis
 from auto_LiRPA.utils import (
         stop_criterion_placeholder, stop_criterion_all,
         stop_criterion_batch_any, stop_criterion_general,
@@ -47,6 +48,7 @@ from state import (
     BatchedlA,
     IntermBoundsFactory,
 )
+from state.alpha import SDP_DOMAIN_PREFIX
 from state.alpha import resolve_alpha_storage_dtype
 from prune import PruneAfterCROWN
 from beta_CROWN_solver_utils import build_history_and_set_bounds_static
@@ -55,6 +57,86 @@ from heuristics.nonlinear import precompute_A
 from domain_clipper import DomainClipper
 from cuts.cplex_cut_recorder import CplexCutRecorder
 from state import WorkingIntermBoundsInfo
+
+
+def _validate_sdp_root_norm(norm):
+    """SDP-CROWN needs an L1, L2 or Linf (box) root perturbation."""
+    if norm not in (1, 2, float("inf")):
+        raise NotImplementedError(
+            "SDP-CROWN supports L1, L2, and Linf/elementwise-box root "
+            f"perturbations; got norm {norm!r}.")
+
+
+def _retain_initial_crown_lower_bound(optimized_ret, crown_lb):
+    """Elementwise best of the SDP-CROWN lower bound and the warm-up alpha-CROWN bound `crown_lb`.
+
+    `keep_best` cannot recover `crown_lb`: it was computed before the optimizer loop.
+    """
+    optimized_lb = optimized_ret[0]
+    if optimized_lb is None:
+        return optimized_ret
+    if optimized_lb.shape != crown_lb.shape:
+        raise ValueError(
+            'SDP-CROWN and warm-up alpha-CROWN lower bounds have different '
+            f'shapes: {tuple(optimized_lb.shape)} versus '
+            f'{tuple(crown_lb.shape)}.')
+    if optimized_lb.dtype != crown_lb.dtype:
+        # Never silently round a certified lower bound to a less precise type.
+        raise ValueError(
+            'SDP-CROWN and warm-up alpha-CROWN lower bounds have different '
+            f'dtypes: {optimized_lb.dtype} versus {crown_lb.dtype}.')
+    crown_lb = crown_lb.to(device=optimized_lb.device)
+    finite_optimized = torch.isfinite(optimized_lb)
+    finite_crown = torch.isfinite(crown_lb)
+    # The larger bound if both are finite, else the finite one (torch.fmax would keep a +inf).
+    retained_lb = torch.where(
+        finite_crown,
+        torch.where(
+            finite_optimized,
+            torch.maximum(optimized_lb, crown_lb),
+            crown_lb,
+        ),
+        optimized_lb,
+    )
+    return (retained_lb,) + tuple(optimized_ret[1:])
+
+
+def _activation_sdp_bound_opts(crown_args, nonlinear_branching):
+    """The `sdp_*` options of `optimize_bound_args` for the root call (`solver.sdp-crown`).
+
+    The root call reserves spare constraint slots for the branch-and-bound children. Intermediate
+    multipliers are dropped unless nonlinear branching reads the A matrices they give.
+    """
+    constraint_args = crown_args['constraints']
+    ellipsoid_args = crown_args['ellipsoids']
+    iteration_args = crown_args['iterations']
+    return {
+        'sdp_mode': crown_args['mode'],
+        'sdp_affine_image_layers': crown_args['affine_image_layers'],
+        'sdp_affine_image_intermediate': crown_args['affine_image_intermediate'],
+        'sdp_adam_g_form': crown_args['g_form'],
+        'sdp_adam_relu_upper_line': crown_args['relu_upper_line'],
+        'sdp_ellipsoid_kind': ellipsoid_args['kind'],
+        'sdp_ellipsoid_count': ellipsoid_args['count'],
+        'sdp_optimizer': crown_args['optimizer'],
+        'sdp_perron_iterations': crown_args['perron_iterations'],
+        # The learned scale l applies to the affine-image form with Adam and no Perron iterations.
+        'sdp_learn_scale': (crown_args['learn_scale'] and crown_args['mode'] == 'affine-image'
+                            and crown_args['optimizer'] == 'adam'
+                            and not crown_args['perron_iterations']),
+        'sdp_adam_row_smoothing': crown_args['row_smoothing'],
+        'sdp_sectors': constraint_args['sectors'],
+        'sdp_quadratic_bounds': constraint_args['quadratic_bounds'],
+        'sdp_linear_bounds': constraint_args['linear_bounds'],
+        'sdp_iterations': iteration_args['final'],
+        'sdp_intermediate_iterations': iteration_args['intermediate'],
+        'sdp_intermediate_batch_size': crown_args['intermediate_batch_size'],
+        'sdp_alpha_rounds': crown_args['alpha_rounds'],
+        'sdp_continue': False,
+        'sdp_reserve_slots': True,
+        'sdp_refresh_slots': False,
+        'sdp_drop_intermediate_states': not nonlinear_branching,
+    }
 
 
 class LiRPANet:
@@ -88,7 +170,7 @@ class LiRPANet:
             'fixed_reducemax_index': True,
             'matmul': {'share_alphas': solver_args['alpha-crown']['matmul_share_alphas']},
             'tanh': {'loose_threshold': bab_args['branching']['nonlinear_split']['loose_tanh_threshold']},
-            'activation_bound_option': solver_args['crown']['activation_bound_option'],
+            'same_slope': solver_args['crown']['same_slope'],
             'buffers': {'has_batchdim': general_args['buffer_has_batchdim']},
             'optimize_bound_args': {
                 'apply_output_constraints_to': solver_args['invprop']['apply_output_constraints_to'],
@@ -122,7 +204,8 @@ class LiRPANet:
                     else:
                         base[key] = value
             update_nested_dict(bound_opts, user_bound_opts)
-        self.net = BoundedModule(
+        module = arguments.Config.hook('bounded_module') or BoundedModule
+        self.net = module(
             model_ori, torch.zeros(in_size, device=self.device),
             bound_opts=bound_opts,
             device=self.device
@@ -178,6 +261,8 @@ class LiRPANet:
         self.domain_interm_factory: IntermBoundsFactory | None = None
 
         self.tot_ambi_nodes = 0  # total number of ambiguous nodes, predefined here.
+        # get_split_nodes enables depth exhaustion for ReLU-only bound graphs.
+        self.split_depth_is_finite = False
         self.solver_model_initialized = False
 
     @property
@@ -313,6 +398,10 @@ class LiRPANet:
             self.timer.start("func")
             self.timer.start("prepare")
 
+        ret = self._expand_tensors(d, batch)
+        interm_bounds, lb_last, ub_last, c, new_x, x_Ls, x_Us = ret
+        new_x_Ls, new_x_Us = None, None
+
         if self.net.cut_used:
             self.disable_cut_for_branching()
         if beta:
@@ -329,15 +418,11 @@ class LiRPANet:
             # even we need to use cut, maybe the cut is not fetched yet
             if self.net.cut_used:
                 iteration = self.set_cut_params(
-                    batch, batch, d.get('split_history', None))
+                    batch, batch, d.get('split_history'), num_specs=c.size(1))
             # here to handle the case where the split node happen to be in the
             # cut constraint !!!
         else:
             nums_effective_beta_per_domain = ValueError("beta flag is not on")
-
-        ret = self._expand_tensors(d, batch)
-        interm_bounds, lb_last, ub_last, c, new_x, x_Ls, x_Us = ret
-        new_x_Ls, new_x_Us = None, None
 
         if alpha:
             AlphaValueData.from_domain_dict(d).attach_to_net(self)
@@ -528,6 +613,12 @@ class LiRPANet:
                 if not isinstance(node, BoundRelu))
         self.net.get_split_nodes()
         self.split_activations = self.net.split_activations
+        # A ReLU bound graph needs at most one phase split per unstable coordinate.
+        # Split policy chooses candidates; all perturbed nonlinearities count here.
+        self.split_depth_is_finite = all(
+            isinstance(node, BoundRelu)
+            for node in self.net.bound_ancestors
+            if node.perturbed and node.requires_input_bounds)
         if verbose:
             print('Split layers:')
             for layer in self.net.split_nodes:
@@ -547,6 +638,7 @@ class LiRPANet:
               interm_bounds=None, return_A=False,
               or_spec_size=None,
               full_alpha_info=False,
+              sdp_fix_interm_bounds=None,
               ):
         # TODO merge with build_with_refined_bounds()
         solver_args = arguments.Config['solver']
@@ -561,9 +653,21 @@ class LiRPANet:
             bab_args["clip_n_verify"]["clip_interm_domain"]["clip_in_alpha_crown"])
         enable_opt_interm_bounds = arguments.Config["solver"]["beta-crown"]["enable_opt_interm_bounds"]
         enable_input_split = branching_args["input_split"]['enable']
-        need_alphas = bounding_method in ['alpha-crown', 'alpha-forward']
+        # BaB domains carry alpha: SDP-CROWN keeps the initial values for the domain transport.
+        need_alphas = bounding_method in ['alpha-crown', 'sdp-crown', 'alpha-forward']
         # get_all_alphas: we need both intermediate and final alphas
         get_all_alphas = enable_opt_interm_bounds or enable_input_split
+        # For grouped OR specifications, solving_rows must preserve clause
+        # counts, group membership and clause order: or_spec_size still
+        # describes the original layout. The check below only validates counts.
+        rows = arguments.Config.hook('solving_rows')
+        if rows is not None:
+            num_rows = c.shape[1]
+            c, rhs = rows(c, rhs)
+            if (stop_criterion in (stop_criterion_general, stop_criterion_all)
+                    and (c.shape[1] != num_rows or rhs.shape[1] != num_rows)):
+                raise ValueError('solving_rows cannot change clause counts for grouped OR '
+                                 'specifications; OR group sizes must stay aligned.')
         # When full_alpha_info is True, we get all items related to alpha,
         #   including alpha values, some indices (like alpha_lookup_idx if sparse alpha is enabled)...
         #   the alpha dict is in the form of
@@ -616,7 +720,7 @@ class LiRPANet:
 
             # ---------- Compute bounds with different methods START ----------
             prune_after_crown = None
-            if bounding_method == 'alpha-crown':
+            if bounding_method in ('alpha-crown', 'sdp-crown'):
                 # NOTE: There are some fast paths for alpha-crown.
                 # 1. If we have only one batch, and we can verify it, we can return directly.
                 # 2. If we enable attack with middle order and the attack is successful, we can return directly.
@@ -670,16 +774,36 @@ class LiRPANet:
                             print("pgd attack succeed in middle order")
                             return None, {'attack_examples': attack_examples}
 
-                    if enable_clip_domains or clip_in_alpha_crown:
+                    root_alpha_options = dict(
+                        self.net.bound_opts['optimize_bound_args'])
+                    if bounding_method == 'sdp-crown':
+                        _validate_sdp_root_norm(batch_x.ptb.norm)
+                        if branching_args['input_split']['enable']:
+                            raise NotImplementedError(
+                                'SDP-CROWN is currently integrated with activation BaB only.')
+                        if bab_args['cut']['enabled']:
+                            raise NotImplementedError(
+                                'SDP-CROWN BaB does not yet support cutting planes.')
+                        self._set_sdp_root_bound_opts(
+                            sdp_fix_interm_bounds=sdp_fix_interm_bounds)
+                        print('Using SDP-CROWN to initialize bounds.')
+                    elif enable_clip_domains or clip_in_alpha_crown:
                         print('Using alpha-CROWN with output constraints to initialize bounds.')
                     else:
                         print('Using alpha-CROWN to initialize bounds.')
-                    ret = self.net.compute_bounds(
+                    compute_options = dict(
                         x=(batch_x,), C=batch_c, method='CROWN-Optimized',
                         return_A=self.return_A, needed_A_dict=self.needed_A_dict,
                         bound_upper=False, aux_reference_bounds=aux_reference_bounds,
                         cutter=self.cutter, interm_bounds=batch_interm_bounds,
                         decision_thresh=rhs)
+                    if (bounding_method == 'sdp-crown'
+                            and solver_args['alpha-crown']['iteration'] != 0):
+                        ret = self._run_split_root_with_alpha(
+                            stop_criterion_func, root_alpha_options,
+                            **compute_options)
+                    else:
+                        ret = self.net.compute_bounds(**compute_options)
             elif bounding_method == 'alpha-forward':
                 warnings.warn('alpha-forward can only be used with input split for now')
                 self.net.bound_opts['optimize_bound_args']['init_alpha'] = True
@@ -695,10 +819,15 @@ class LiRPANet:
                             )
                         ret = lb, ub
                     else:
-                        ret = self.net.compute_bounds(
-                            x=(batch_x,), C=batch_c, method=bounding_method,
-                            bound_upper=False, return_A=self.return_A,
-                            needed_A_dict=self.needed_A_dict)
+                        bounds = arguments.Config.hook('root_bounds')
+                        if bounds is not None:
+                            ret = bounds(self, batch_x, batch_c, method=bounding_method,
+                                         return_A=self.return_A, needed_A_dict=self.needed_A_dict)
+                        else:
+                            ret = self.net.compute_bounds(
+                                x=(batch_x,), C=batch_c, method=bounding_method,
+                                bound_upper=False, return_A=self.return_A,
+                                needed_A_dict=self.needed_A_dict)
             # ----------- Compute bounds with different methods END -----------
 
             lb, ub = ret[0], ret[1]
@@ -851,10 +980,31 @@ class LiRPANet:
                 interm_bounds=batch_interm_bounds,
                 reference_alphas=batch_alphas,
                 skip_bound_compute=True)
+            if batch_alphas is not None:
+                # init_alpha restores the alpha entries only; attach the SDP entries explicitly.
+                sdp_batch_values = {
+                    name: values for name, values in batch_alphas.items()
+                    if name.startswith(SDP_DOMAIN_PREFIX)
+                }
+                AlphaValueData(_data=sdp_batch_values).attach_to_net(self)
 
-            self.set_crown_bound_opts('alpha')
+            split_handoff = (solver_args['bound_prop_method'] == 'sdp-crown'
+                             and batch_alphas is not None
+                             and has_split_basis(self.net, self.final_name))
+            self.set_crown_bound_opts('sdp' if split_handoff else 'alpha')
 
-            if solver_args['skip_with_refined_bound']:
+            if split_handoff:
+                self.net.set_bound_opts({'optimize_bound_args': {
+                    'enable_beta_crown': False, 'enable_alpha_crown': False,
+                    'fix_interm_bounds': True}})
+                self.set_split_continue_opts()
+                print('SDP-CROWN on the children: fixed intermediate bounds, '
+                      'no alpha optimization.')
+                ret = self.net.compute_bounds(
+                    x=(batch_x,), method='crown-optimized', bound_upper=False,
+                    return_A=self.return_A, C=batch_c, interm_bounds=batch_interm_bounds,
+                    needed_A_dict=self.needed_A_dict)
+            elif solver_args['skip_with_refined_bound']:
                 print('all alpha initialized')
                 if not self.return_A:
                     # FIXME "A" is incorrect later when calling get_lA
@@ -1014,10 +1164,48 @@ class LiRPANet:
             return None
         return {layer.name: ([], [], [], [], []) for layer in self.net.split_nodes}
 
+    def set_split_continue_opts(self):
+        """Make the next split-PDHG call continue from the state stored with the BaB domains.
+
+        It has the step budget `iterations.child` and fills the spare slots on the domains'
+        intervals. Call it after `set_crown_bound_opts('sdp')`.
+        """
+        sdp_args = arguments.Config['solver']['sdp-crown']
+        self.net.set_bound_opts({'optimize_bound_args': {
+            # The domains carry their alpha, as for beta-CROWN; new alpha would not match it.
+            'init_alpha': False,
+            'sdp_continue': True,
+            'sdp_iterations': sdp_args['iterations']['child'],
+            'sdp_reserve_slots': False,
+            'sdp_refresh_slots': True,
+        }})
+
     def set_crown_bound_opts(self, crown_name):
         solver_args = arguments.Config['solver']
         bab_args = arguments.Config['bab']
         crown_args = solver_args[f'{crown_name}-crown']
+        if crown_name == 'sdp':
+            self.net.set_bound_opts({'optimize_bound_args': {
+                # CROWN lines come from alpha-CROWN; BaB children set their own alpha policy later.
+                'enable_alpha_crown': True,
+                'enable_SDP_GH_crown': True,
+                'lr_alpha': solver_args['alpha-crown']['lr_alpha'],
+                'use_shared_alpha': solver_args['alpha-crown'][
+                    'share_alphas'],
+                **_activation_sdp_bound_opts(crown_args, self.nonlinear_split),
+                # A fresh root call; update_bounds_core makes BaB calls continue from stored state.
+                'fix_interm_bounds': True,
+                'init_alpha': True,
+                'keep_best': True,
+                # Shared by the root and BaB calls; update_bounds_core sets the BaB-only values.
+                'pruning_in_iteration': False,
+                'start_save_best': solver_args['start_save_best'],
+                'loss_reduction_func': reduction_str2func(
+                    arguments.Config['general']['loss_reduction_func']),
+                'reproduce_alpha_bounds':
+                    solver_args['reproduce_alpha_bounds'],
+            }})
+            return
         opt_bound_args = {
             'reproduce_alpha_bounds': (
                 solver_args['reproduce_alpha_bounds']),
@@ -1030,7 +1218,10 @@ class LiRPANet:
         }
         if crown_name == 'alpha':
             opt_bound_args.update({
+                'alpha_width_penalty': crown_args.get('width_penalty', 0.0),
                 'enable_alpha_crown': True, 'enable_beta_crown': False,
+                # set_bound_opts merges, so switch off SDP-CROWN set by an earlier call.
+                'enable_SDP_GH_crown': False,
                 'init_alpha': False, 'fix_interm_bounds': True,
                 'use_shared_alpha': crown_args['share_alphas'],
                 'early_stop_patience': solver_args['early_stop_patience'],
@@ -1039,6 +1230,8 @@ class LiRPANet:
             })
         elif crown_name == 'beta':
             opt_bound_args.update({
+                # Off for beta-CROWN; SDP-CROWN children switch it on (update_bounds_phases.py).
+                'enable_SDP_GH_crown': False,
                 'optimizer': crown_args['optimizer'],
                 'lr_beta': crown_args['lr_beta'],
                 'pruning_in_iteration': bab_args['pruning_in_iteration'],
@@ -1050,6 +1243,69 @@ class LiRPANet:
                 'share_gammas': False,
             })
         self.net.set_bound_opts({'optimize_bound_args': opt_bound_args})
+
+    def _set_sdp_root_bound_opts(self, sdp_fix_interm_bounds=None):
+        """SDP-CROWN options of the root call, optionally with `fix_interm_bounds` overridden."""
+        self.set_crown_bound_opts('sdp')
+        if sdp_fix_interm_bounds is not None:
+            self.net.set_bound_opts({'optimize_bound_args': {
+                'fix_interm_bounds': bool(sdp_fix_interm_bounds),
+            }})
+
+    def _run_split_root_with_alpha(self, stop_criterion, alpha_bound_options,
+                                   **compute_options):
+        """Root bound: alpha-CROWN with optimized intermediate bounds, then SDP-CROWN from there.
+
+        SDP-CROWN starts from the alpha-CROWN intervals and alpha; where it ends below the
+        alpha-CROWN bound, that bound is kept. Both stages run inside build(), so inside
+        abcrown's per-instance timer.
+        """
+        iterations = int(arguments.Config['solver']['alpha-crown']['iteration'])
+        if iterations < 0:
+            raise ValueError('solver.alpha-crown.iteration must be nonnegative.')
+        saved_opts = dict(self.net.bound_opts['optimize_bound_args'])
+        saved_interm = self.net.bound_opts.get('enable_opt_interm_bounds', False)
+        alpha_options = dict(compute_options)
+        alpha_options['reference_bounds'] = compute_options.get('aux_reference_bounds')
+        try:
+            # The full alpha option set from before the SDP setup (a partial update keeps SDP's).
+            self.net.bound_opts['optimize_bound_args'].clear()
+            self.net.bound_opts['optimize_bound_args'].update(alpha_bound_options)
+            self.net.set_bound_opts({'enable_opt_interm_bounds': True,
+                'optimize_bound_args': {
+                    'iteration': iterations, 'init_alpha': False,
+                    'fix_interm_bounds': False,
+                    'stop_criterion_func': saved_opts['stop_criterion_func'],
+                    'early_stop_patience': iterations + 1}})
+            alpha_ret = self.net.compute_bounds(**alpha_options)
+            print('alpha-CROWN bounds before SDP-CROWN (first 10 items):',
+                  alpha_ret[0].detach().flatten()[:10].tolist())
+            prepared = dict(compute_options.get('interm_bounds') or {})
+            prepared.update({n.inputs[0].name: (
+                n.inputs[0].lower.detach().clone(),
+                n.inputs[0].upper.detach().clone())
+                for n in self.net.get_enabled_alpha_activations()})
+        finally:
+            self.net.bound_opts['optimize_bound_args'].clear()
+            self.net.bound_opts['optimize_bound_args'].update(saved_opts)
+            self.net.bound_opts['enable_opt_interm_bounds'] = saved_interm
+        if bool(stop_criterion(alpha_ret[0]).all()):
+            print('Verified with alpha-CROWN before SDP-CROWN!')
+            return alpha_ret
+        compute_options['interm_bounds'] = prepared
+        # Start from the alpha and intervals the warm-up left on the nodes: no init_alpha.
+        options = self.net.bound_opts['optimize_bound_args']
+        init_alpha = options['init_alpha']
+        options['init_alpha'] = False
+        try:
+            sdp_ret = self.net.compute_bounds(**compute_options)
+        finally:
+            options['init_alpha'] = init_alpha
+        ret = _retain_initial_crown_lower_bound(sdp_ret, alpha_ret[0].detach())
+        retained = int((ret[0] > sdp_ret[0]).sum().detach().cpu().item())
+        if retained:
+            print(f'alpha-CROWN bound kept for {retained} items where SDP-CROWN is looser.')
+        return ret
 
     def _print_interm_bounds(self, lb=None, ub=None):
         if lb is not None:
@@ -1099,7 +1355,7 @@ class LiRPANet:
         self.input_name = extract_var_names(self.net[input_name].solver_vars)
 
     def alpha_drop_unused(self):
-        optimizable_activations = self.net.get_enabled_opt_act()
+        optimizable_activations = self.net.get_enabled_alpha_activations()
         keep_nodes = self.alpha_start_nodes
         for m in optimizable_activations:
             m.drop_unused_alpha(keep_nodes)
@@ -1238,6 +1494,25 @@ class BatchHandler:
             # and just copy other items like alpha_lookup_idx, alpha_indices... if exist.
             for node_name in self.reference_alphas:
                 batch_alphas[node_name] = {}
+                if node_name.startswith(SDP_DOMAIN_PREFIX):
+                    stored_values = self.reference_alphas[node_name]
+                    if "alpha" in stored_values:
+                        stored_values = stored_values["alpha"]
+                    for start_node_name, parameter in (
+                            stored_values.items()):
+                        # [side, spec, 1, ...] of incomplete verification -> [side, 1, domain, ...].
+                        if (parameter.size(2) == 1
+                                and parameter.size(1) == self.batch_size_ori):
+                            parameter = parameter[:, :, 0, ...].unsqueeze(1)
+                        if parameter.size(2) == 1:
+                            parameter = expand_batch(
+                                parameter, actual_batch_size, device, 2)
+                        else:
+                            assert parameter.size(2) == self.batch_size_ori
+                            parameter = self.take_batch(
+                                parameter, batch_idx, device, 2)
+                        batch_alphas[node_name][start_node_name] = parameter
+                    continue
                 for kk in self.reference_alphas[node_name]:
                     if kk == 'alpha':
                         # alpha values are different for different batches.

@@ -35,12 +35,20 @@ def attack(model_ori, x: BoundedTensor, c: torch.Tensor, rhs: torch.Tensor, or_s
     if "GAMA" in attack_config["attack_mode"]:
         GAMA_loss = True
 
+    perturbation = getattr(x, "ptb", None)
+
     # format data
     x, data_min, data_max, c, rhs = process_data_for_attack(x, c, rhs, or_spec_size)
 
     attack_function = eval(attack_config["attack_func"])
     attack_kwargs = dict(
         initialization=initialization, GAMA_loss=GAMA_loss, vnnlib=vnnlib)
+    if getattr(perturbation, "norm", None) == 2:
+        if attack_function is not attack_with_general_specs:
+            raise NotImplementedError(
+                "Custom attack functions must explicitly implement L2 "
+                "projection before they can be used with an L2 specification.")
+        attack_kwargs.update(attack_norm=2, attack_epsilon=perturbation.eps)
     attack_ret, best_or_idx, adv_input, adv_output, adv_margins, all_adv_candidates = attack_function(
         model_ori, x, data_min, data_max, c, rhs, or_spec_size,
         **attack_kwargs)
@@ -65,7 +73,7 @@ def attack(model_ori, x: BoundedTensor, c: torch.Tensor, rhs: torch.Tensor, or_s
 
 def attack_with_general_specs(model, x, data_min, data_max, C_mat, rhs_mat, or_spec_size,
                               initialization="uniform", GAMA_loss=False,
-                              vnnlib=None):
+                              vnnlib=None, attack_norm=None, attack_epsilon=None):
     r""" Interface to PGD attack.
 
         :param model (torch.nn.Module): PyTorch model under attack.
@@ -81,10 +89,29 @@ def attack_with_general_specs(model, x, data_min, data_max, C_mat, rhs_mat, or_s
         :param GAMA_loss (boolean): whether to use GAMA (Guided adversarial attack) loss in PGD attack
     """
     attack_start_time = time.time()
-    assert arguments.Config["specification"]["norm"] == float("inf"), print('We only support Linf-norm attack.')
+    if attack_norm is None:
+        attack_norm = arguments.Config["specification"]["norm"]
+    if attack_norm not in (torch.inf, 2):
+        raise NotImplementedError(
+            f"PGD does not support specification norm {attack_norm!r}.")
+    l2_attack = attack_norm == 2
 
     attack_config = arguments.Config["attack"]
     general_attack = attack_config["general_attack"]
+    if l2_attack:
+        if attack_epsilon is None:
+            attack_epsilon = arguments.Config["specification"]["epsilon"]
+        if not general_attack:
+            raise NotImplementedError("L2 PGD requires attack.general_attack=true.")
+        if initialization != "uniform" or GAMA_loss:
+            raise NotImplementedError(
+                "L2 PGD currently supports uniform/clean initialization without GAMA.")
+        if attack_config["pgd_alpha_scale"]:
+            raise NotImplementedError(
+                "Elementwise PGD alpha scaling is not defined for an L2 ball.")
+        # Search the set the verifier certifies, the L2 ball without the data range: PGD runs
+        # in the box x +- eps and projects onto the ball.
+        data_min, data_max = x - attack_epsilon, x + attack_epsilon
 
     # Step 1: Import attack functions based on version
     # Now we have use the new version of general attack by default.
@@ -112,8 +139,13 @@ def attack_with_general_specs(model, x, data_min, data_max, C_mat, rhs_mat, or_s
         use_adam = False
     else:
         if alpha == 'auto':
-            max_eps = torch.max(data_max - data_min).item() / 2
-            alpha = max_eps / 4
+            if l2_attack:
+                # L2: steps of 2 eps / pgd_steps along the normalized gradient.
+                alpha = 2.0 * float(attack_epsilon) / max(
+                    arguments.Config["attack"]["pgd_steps"], 1)
+            else:
+                max_eps = torch.max(data_max - data_min).item() / 2
+                alpha = max_eps / 4
         else:
             alpha = float(alpha)
     num_restarts = arguments.Config["attack"]["pgd_restarts"]
@@ -146,7 +178,7 @@ def attack_with_general_specs(model, x, data_min, data_max, C_mat, rhs_mat, or_s
     # Step 5: Check if the clean input is already adversarial
     # [1, num_or, *input_shape], [1, num_or, num_output], [1, num_spec], [1, num_or]
     adv_input_per_or, adv_output_per_or, adv_margin_per_spec, adv_margin_per_or = eval(arguments.Config["attack"]["adv_example_finalizer"])(
-        model, batched_x, torch.zeros_like(batched_x), batched_data_max, batched_data_min, batched_C_mat, batched_rhs_mat, or_spec_size
+        model, batched_x, torch.zeros_like(batched_x), batched_data_min, batched_data_max, batched_C_mat, batched_rhs_mat, or_spec_size
     )
 
     # Unsqueeze data to match API requirements of different versions of test_conditions().
@@ -213,7 +245,7 @@ def attack_with_general_specs(model, x, data_min, data_max, C_mat, rhs_mat, or_s
             batched_C_mat, batched_rhs_mat, or_spec_size, alpha,
             initialization=initialization, GAMA_loss=GAMA_loss,
             use_adam=use_adam, num_restarts=min(batch_size, num_restarts),
-            vnnlib=vnnlib
+            vnnlib=vnnlib, l2_epsilon=attack_epsilon if l2_attack else None
         )
 
         # Step 7: Save the best adversarial examples

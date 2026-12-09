@@ -36,6 +36,16 @@ papers building up the bound propagation framework since 2018. See [Publications
 
 News (2025 - 2026)
 ----------------------
+- α,β-CROWN now includes [**GEAR**](https://verified-intelligence.github.io/GEAR/)
+  (NeurIPS 2026), a GPU-accelerated global solver that uses linear bound propagation
+  for bounded continuous nonlinear programs. See the
+  [GEAR repository](https://github.com/Verified-Intelligence/GEAR) for code,
+  benchmarks, and experiment logs. (12/2026)
+- α,β-CROWN now includes **SDP-CROWN**, a scalable bound propagation framework
+  that uses semidefinite programming (SDP) to tighten the linear
+  relaxations at a nonlinearity. See the
+  [SDP-CROWN paper](https://arxiv.org/pdf/2506.06665) and the
+  [affine-image extension](https://arxiv.org/pdf/2611.26978). (12/2026)
 - α,β-CROWN is the winner of [VNN-COMP 2026](https://github.com/VNN-COMP/vnncomp2026_results). (08/2026)
 - α,β-CROWN now provides a **new Python API** that allows users to run the verifier programmatically in Python **without** manually exporting ONNX models, writing VNNLIB specifications, or preparing config files. A good set of **default configuration automatically handles diverse verification scenarios**, while all options remain fully customizable through the API. (**See [API documentation](complete_verifier/docs/abcrown_api.md)**).
 - α,β-CROWN is the winner of [VNN-COMP 2025](https://sites.google.com/view/vnn2025) and is **ranked top-1** in all [scored benchmarks](https://github.com/VNN-COMP/vnncomp2025_results/blob/main/SCORING-SMALL-TOL/latex/main.pdf). (08/2025)
@@ -193,6 +203,21 @@ See the [Python API documentation](complete_verifier/docs/abcrown_api.md) and
 [Python examples](complete_verifier/examples_abcrown) for more applications
 and configuration options.
 
+### Global Nonlinear Optimization with GEAR
+
+GEAR uses bounds from alpha-beta-CROWN to minimize or maximize a scalar
+objective over a box with optional constraints. Run this small PyTorch example
+from the repository root:
+
+```bash
+python -m complete_verifier.gear.example
+```
+
+The [example](complete_verifier/gear/example.py) uses CPU. GEAR reports a
+candidate accepted at the configured feasibility tolerance and a separate
+dual bound. The default feasibility tolerance is `1e-6`. Set the device to
+`cuda` for GPU solving.
+
 ### Command-Line Benchmark Runs
 
 For existing YAML configurations and VNNLIB benchmark properties, use the
@@ -251,7 +276,7 @@ We provide bibtex entries at the end of this section.
 
 * **INVPROP** ([Kotha et al., NeurIPS 2023](https://arxiv.org/pdf/2302.01404.pdf)) handles constraints on the outputs of neural networks which enables tight and provable bounds on the preimage of a neural network. We demonstrated several applications, including OOD detection, backward reachability analysis for NN-controlled systems, and tightening bounds for robustness verification.
 
-* **BICCOS** ([Zhou et al., NeurIPS 2024](https://openreview.net/pdf?id=FwhM1Zpyft)) generates effective cutting planes during branch-and-bound to tighten verification bounds. The cutting plane generation process is efficient and scalable and does not require a MIP solver.
+* **BICCOS** ([Zhou et al., NeurIPS 2024](https://openreview.net/pdf?id=FwhM1Zpyft)) generates effective cutting planes during branch-and-bound to tighten verification bounds. The cutting plane generation process is efficient and scalable and does not require a MIP solver. See the [BICCOS guide](complete_verifier/docs/biccos.md) for configuration, supported queries, and cut validity requirements.
 
 * **GenBaB** ([Shi et al., TACAS 2025](https://arxiv.org/pdf/2405.21063.pdf)) enables branch-and-bound based verification for general nonlinear functions, achieving significant improvements on verifying neural networks with non-ReLU nonlinearties (such as Transformers), and enabling new applications that contain complicated nonlinear functions on the output of neural networks, such as [ML for AC Optimal Power Flow](https://github.com/AI4OPT/ml4acopf_benchmark).
 

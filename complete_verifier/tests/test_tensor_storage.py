@@ -13,10 +13,16 @@
 ##                                                                     ##
 #########################################################################
 """Unit tests for tensor_storage.py"""
+import gc
 import os
+import subprocess
 import sys
+import textwrap
 import unittest
+import weakref
+from unittest.mock import patch
 
+import pytest
 import torch
 
 # Add complete_verifier to path
@@ -401,26 +407,17 @@ class TestHugeTensorAllocator(unittest.TestCase):
 
     def test_allocate_fallback(self):
         """Test allocation fallback when hugepages not supported."""
-        # This should work regardless of hugepage support
-        tensor = HugeTensorAllocator.allocate((10, 10), torch.float32)
+        with patch.object(HugeTensorAllocator, 'is_supported', return_value=False):
+            with torch.device('meta'):
+                tensor = HugeTensorAllocator.allocate((10, 10), torch.float32)
         self.assertEqual(tensor.shape, (10, 10))
         self.assertEqual(tensor.dtype, torch.float32)
+        self.assertEqual(tensor.device.type, 'cpu')
 
     def test_allocate_empty_tensor(self):
         """Test allocation of empty tensor."""
         tensor = HugeTensorAllocator.allocate((0, 10), torch.float32)
         self.assertEqual(tensor.shape, (0, 10))
-
-    def test_free_regular_tensor(self):
-        """Test freeing a regular tensor returns None (no-op)."""
-        tensor = torch.randn(10, 10)
-        result = HugeTensorAllocator.free(tensor)
-        self.assertIsNone(result)
-
-    def test_free_none(self):
-        """Test freeing None pointer returns None."""
-        result = HugeTensorAllocator.free(None)
-        self.assertIsNone(result)
 
 
 class TestTensorStorageAttributes(unittest.TestCase):
@@ -438,6 +435,114 @@ class TestTensorStorageAttributes(unittest.TestCase):
         storage = StackTensorStorage((0, 10), initial_size=16, device='cpu')
         storage.append(torch.randn(5, 10))
         self.assertEqual(storage.tensor().device.type, 'cpu')
+
+
+@pytest.fixture
+def hugepage_cpu_buffers(monkeypatch):
+    """Exercise the CPU hugepage policy without allocating any CUDA tensors."""
+    if HugeTensorAllocator._libc is None:
+        pytest.skip('Hugepage allocation requires Linux libc with madvise')
+    monkeypatch.setattr(HugeTensorAllocator, 'is_supported', lambda: True)
+    monkeypatch.setattr(torch.cuda, 'is_available', lambda: True)
+
+
+@pytest.mark.parametrize('dtype', (torch.float32, torch.float64, torch.int64))
+@pytest.mark.parametrize('size_bytes', (0, 32, HugeTensorAllocator.ALIGN_SIZE + 32))
+@pytest.mark.parametrize('default_device', ('cpu', 'meta'))
+def test_hugepage_allocation_shape_dtype_and_alignment(
+        hugepage_cpu_buffers, dtype, size_bytes, default_device):
+    """Page-aligned CPU buffers preserve shape and dtype across default devices."""
+    shape = (2, size_bytes // (2 * dtype.itemsize))
+    with torch.device(default_device):
+        tensor = HugeTensorAllocator.allocate(shape, dtype)
+    assert tensor.shape == shape
+    assert tensor.dtype == dtype
+    assert tensor.device.type == 'cpu'
+    assert tensor.is_contiguous()
+    if size_bytes >= HugeTensorAllocator.ALIGN_SIZE:
+        assert tensor.data_ptr() % HugeTensorAllocator.ALIGN_SIZE == 0
+    tensor.fill_(3)
+    assert torch.equal(tensor, torch.full(shape, 3, dtype=dtype))
+
+
+@pytest.mark.parametrize('storage_cls', (StackTensorStorage, QueueTensorStorage))
+def test_popped_hugepage_view_outlives_storage(hugepage_cpu_buffers, storage_cls):
+    """A popped view retains its buffer after the domain storage is destroyed."""
+    width = HugeTensorAllocator.ALIGN_SIZE // (2 * torch.float64.itemsize)
+    data = torch.zeros(2, width, dtype=torch.float64)
+    data[:, :2] = torch.tensor([[1., 2.], [3., 4.]], dtype=torch.float64)
+    storage = storage_cls(data, initial_size=2)
+    popped = storage.pop(1)
+    owner = weakref.ref(storage)
+    del storage
+    gc.collect()
+    assert owner() is None
+    expected = [[3., 4.]] if storage_cls is StackTensorStorage else [[1., 2.]]
+    torch.testing.assert_close(popped[:, :2], data.new_tensor(expected))
+    popped[:, :2].add_(1)
+    torch.testing.assert_close(popped[:, :2], data.new_tensor(expected) + 1)
+
+
+@pytest.mark.parametrize('storage_cls', (StackTensorStorage, QueueTensorStorage))
+def test_hugepage_storage_growth_preserves_contents(hugepage_cpu_buffers, storage_cls):
+    """Growing a stack or a wrapped queue preserves the remaining domain data."""
+    width = HugeTensorAllocator.ALIGN_SIZE // (2 * torch.float32.itemsize)
+    data = torch.arange(1., 5., dtype=torch.float32)[:, None].expand(4, width)
+    storage = storage_cls(data, initial_size=4)
+    storage.pop(3)
+    # The queue writes across its buffer boundary before the next append grows it.
+    storage.append(torch.full((2, width), 5., dtype=torch.float32))
+    storage.append(torch.full((2, width), 6., dtype=torch.float32))
+    first = 1. if storage_cls is StackTensorStorage else 4.
+    expected = torch.tensor([first, 5., 5., 6., 6.], dtype=torch.float32)
+    torch.testing.assert_close(storage.tensor()[:, 0], expected)
+    torch.testing.assert_close(storage.tensor()[:, -1], expected)
+
+
+@pytest.mark.parametrize('storage_cls', (StackTensorStorage, QueueTensorStorage))
+def test_repeated_hugepage_storages_release_memory(hugepage_cpu_buffers, storage_cls):
+    """Repeated BaB-style buffer growth and destruction have bounded host RSS."""
+    script = textwrap.dedent('''
+        import gc
+        import os
+        import sys
+        import torch
+        from tensor_storage import HugeTensorAllocator, StackTensorStorage, QueueTensorStorage
+
+        torch.set_num_threads(1)
+        HugeTensorAllocator.is_supported = classmethod(lambda cls: True)
+        torch.cuda.is_available = lambda: True
+        storage_cls = {'StackTensorStorage': StackTensorStorage,
+                       'QueueTensorStorage': QueueTensorStorage}[sys.argv[1]]
+        width = 1024 * 1024 // torch.float32.itemsize
+
+        def cycle():
+            data = torch.ones(4, width)
+            storage = storage_cls(data, initial_size=4)
+            storage.append(torch.ones(4, width))
+            popped = storage.pop(1)
+            del storage, data
+            assert popped[0, 0] == 1
+            del popped
+            gc.collect()
+
+        def rss():
+            with open('/proc/self/statm') as status:
+                return int(status.read().split()[1]) * os.sysconf('SC_PAGE_SIZE')
+
+        cycle()
+        before = rss()
+        for _ in range(20):
+            cycle()
+        print(rss() - before)
+    ''')
+    result = subprocess.run(
+        [sys.executable, '-c', script, storage_cls.__name__],
+        cwd=os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+        capture_output=True, text=True, timeout=60, check=False)
+    assert result.returncode == 0, result.stdout + result.stderr
+    # Allow allocator caching; retaining each final 8 MiB buffer grows by 160 MiB.
+    assert int(result.stdout.strip()) < 64 * 1024 * 1024
 
 
 if __name__ == '__main__':

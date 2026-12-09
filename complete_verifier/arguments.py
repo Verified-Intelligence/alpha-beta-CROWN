@@ -19,6 +19,8 @@ When adding new commandline parameters, please make sure to provide a clear and 
 """
 
 import re
+import copy
+from contextlib import contextmanager
 import os
 import sys
 import yaml
@@ -31,6 +33,10 @@ import torch
 class ConfigHandler:
 
     def __init__(self):
+        self._activation_stack = []
+        self._extensions = getattr(self, '_extensions', {})
+        for ext in self._extensions.values():
+            ext['active'] = False
         self.config_file_hierarchies = {
             # Given a hierarchy for each commandline option. This hierarchy is used in yaml config.
             # For example: "batch_size": ["solver", "propagation", "batch_size"] will be an element in this dictionary.
@@ -50,6 +56,62 @@ class ConfigHandler:
         self.file = None
         # Parse an empty commandline to get all default arguments.
         self.default_args = vars(self.defaults_parser.parse_args([]))
+
+    def register_extension(self, name, add_options, hooks, enabled):
+        """Register an extension without changing parsers or defaults."""
+        self._extensions[name] = dict(
+            add_options=add_options, hooks=dict(hooks), enabled=enabled, active=False)
+
+    def _save_activation(self):
+        # Definitions and callback owners are persistent; only configuration
+        # data and activation flags belong to this scope.
+        fields = ('all_args', 'default_args', 'defaults_parser', 'no_defaults_parser',
+                  'config_file_hierarchies', 'help_messages', 'file')
+        state = copy.deepcopy({key: getattr(self, key) for key in fields})
+        active = {name: ext['active'] for name, ext in self._extensions.items()}
+        self._activation_stack.append((state, active))
+
+    def activate(self, name):
+        """Add options while preserving caller values; pair with deactivate()."""
+        ext = self._extensions[name]
+        if not ext['active']:
+            self._save_activation()
+            previous = copy.deepcopy(self.all_args)
+            try:
+                ext['add_options'](self)
+                ext['active'] = True
+                self.default_args = vars(self.defaults_parser.parse_args([]))
+                self.construct_config_dict(self.default_args)
+                self.update_config_dict(self.all_args, previous)
+            except BaseException:
+                self.deactivate()
+                raise
+
+    def deactivate(self):
+        """Restore scoped data while retaining registrations and callback identity."""
+        if self._activation_stack:
+            state, active = self._activation_stack.pop()
+            self.__dict__.update(state)
+            for name, ext in self._extensions.items():
+                ext['active'] = active.get(name, False)
+
+    @contextmanager
+    def activated(self, name):
+        """Restore configuration on normal, exceptional and nested exits."""
+        if self._extensions[name]['active']:
+            self._save_activation()
+        else:
+            self.activate(name)
+        try:
+            yield self
+        finally:
+            self.deactivate()
+
+    def hook(self, name):
+        for ext in self._extensions.values():
+            if ext['active'] and name in ext['hooks'] and ext['enabled'](self):
+                return ext['hooks'][name]
+        return None
 
     def add_common_options(self):
         """
@@ -93,9 +155,6 @@ class ConfigHandler:
                           help='Validate counterexamples with ONNXRuntime; '
                           'fail if validation cannot run.',
                           hierarchy=h + ["verify_onnxruntime_output"])
-        self.add_argument("--eval_adv_example", action='store_true',
-                          help='Whether to validate the saved adversarial example.',
-                          hierarchy=h + ["eval_adv_example"])
         self.add_argument("--onnx_adv_example", action='store_true',
                           help='Whether to use the ONNX inference result for saving adversarial examples.',
                           hierarchy=h + ["onnx_adv_example"])
@@ -302,13 +361,13 @@ class ConfigHandler:
                                'by alpha-CROWN.',
                           hierarchy=h + ["reproduce_alpha_bounds"])
         self.add_argument('--bound_prop_method', default="alpha-crown",
-                          choices=["lp", "lp+crown", "alpha-crown", "crown", "forward", "forward+crown",
-                                   "alpha-forward", "crown-ibp", "init-crown", "ibp",
+                          choices=["lp", "lp+crown", "alpha-crown", "sdp-crown", "crown", "forward",
+                                   "forward+crown", "alpha-forward", "crown-ibp", "init-crown", "ibp",
                                    "dynamic-forward", "dynamic-forward+crown", "dynamic-forward+backward"],
                           help='Bound propagation method used for incomplete verification and input split based branch and bound.',
                           hierarchy=h + ["bound_prop_method"])
         self.add_argument('--init_bound_prop_method', default="same",
-                          choices=["same", "alpha-crown", "crown", "forward",
+                          choices=["same", "alpha-crown", "sdp-crown", "crown", "forward",
                                    "forward+crown", "alpha-forward", "crown-ibp",
                                    "init-crown"],
                           help='Bound propagation method used for the initial bound in input split based branch and bound. '
@@ -336,15 +395,19 @@ class ConfigHandler:
         self.add_argument('--max_crown_size', type=int, default=int(1e9),
                           help='Max output size in CROWN (when there are too many output neurons, only part of them will be bounded by CROWN).',
                           hierarchy=h + ["max_crown_size"])
-        self.add_argument("--activation_bound_option", default='adaptive',
-                          choices=["adaptive", "same-slope", "zero-lb", "one-lb"],
-                          help='Options for specifying the way to initialize CROWN bounds for activations.',
-                          hierarchy=h + ["activation_bound_option"])
+        self.add_argument("--same_slope", action='store_true',
+                          help='Require one shared lower and upper slope for supported nonlinear relaxations.',
+                          hierarchy=h + ["same_slope"])
         self.add_argument("--compare_crown_with_ibp", action="store_true",
                           help="Compare CROWN bounds with IBP bounds given existing intermediate bounds.",
                           hierarchy=h + ["compare_crown_with_ibp"])
 
         h = ["solver", "alpha-crown"]
+        self.add_argument('--alpha_width_penalty', type=float, default=0.0,
+                          help='Weight of the intermediate interval widths in the alpha-CROWN '
+                               'loss of the root warm-up before SDP-CROWN. Ignored by plain '
+                               'alpha-CROWN and in BaB, whose intermediate bounds are fixed.',
+                          hierarchy=h + ['width_penalty'])
         self.add_argument('--no_alpha', action='store_false', dest='alpha',
                           help='Disable/Enable alpha crown.',
                           hierarchy=h + ["alpha"])
@@ -391,6 +454,101 @@ class ConfigHandler:
         self.add_argument('--input_split_lr_alpha', type=float, default=0.05,
                           help='Learning rate for alpha-CROWN during input-split based branch and bound.',
                           hierarchy=h + ['input_split_lr_alpha'])
+
+        h = ["solver", "sdp-crown"]
+        # SDP-CROWN (auto_LiRPA/sdp); the root alpha-CROWN warm-up runs
+        # solver.alpha-crown.iteration steps.
+        self.add_argument(
+            "--sdp_mode", choices=["ellipsoid", "affine-image"], default="ellipsoid",
+            help="Layer form: ellipsoid or affine-image.",
+            hierarchy=h + ["mode"])
+        self.add_argument(
+            "--sdp_ellipsoid_kind", choices=["generator", "lipschitz"], default="lipschitz",
+            help="First ellipsoid of each layer: generator (from the forward generator set) or "
+                 "lipschitz (a ball propagated with Lipschitz constants).",
+            hierarchy=h + ["ellipsoids", "kind"])
+        self.add_argument(
+            "--sdp_ellipsoid_count", type=int, default=1,
+            help="Number of ellipsoids per layer; the extra ones are added during the root call.",
+            hierarchy=h + ["ellipsoids", "count"])
+        self.add_argument(
+            "--sdp_intermediate_bounds", choices=["fixed", "recursive"], default="fixed",
+            help="Intermediate bounds of the root call: fixed (from CROWN or alpha-CROWN) or "
+                 "recursive (computed layer by layer with SDP-CROWN).",
+            hierarchy=h + ["intermediate_bounds"])
+        self.add_argument(
+            "--sdp_sectors", type=int, default=None,
+            help="Sectors per neuron; null uses the default of the activation.",
+            hierarchy=h + ["constraints", "sectors"])
+        self.add_argument(
+            "--sdp_quadratic_bounds", type=int, default=0,
+            help="Quadratic lower/upper bound pairs per neuron (smooth activations).",
+            hierarchy=h + ["constraints", "quadratic_bounds"])
+        self.add_argument(
+            "--sdp_linear_bounds", type=int, default=0,
+            help="Extra linear lower/upper bound pairs per neuron (smooth activations).",
+            hierarchy=h + ["constraints", "linear_bounds"])
+        self.add_argument(
+            "--sdp_optimizer", choices=["split-pdhg", "adam"], default="adam",
+            help="Optimizer of the multipliers: split-pdhg or adam.",
+            hierarchy=h + ["optimizer"])
+        self.add_argument(
+            "--sdp_affine_image_layers", type=int, nargs='+', default=None,
+            help="Layers (1-based) in the affine-image form in affine-image mode; null: all.",
+            hierarchy=h + ["affine_image_layers"])
+        self.add_argument(
+            "--sdp_no_affine_image_intermediate", action="store_false",
+            dest="sdp_affine_image_intermediate", default=True,
+            help="Enable/disable the affine-image form for intermediate bounds.",
+            hierarchy=h + ["affine_image_intermediate"])
+        self.add_argument(
+            "--sdp_perron_iterations", type=int, default=0,
+            help="Power iterations for the scale of the affine image; 0 keeps the scale at 1.",
+            hierarchy=h + ["perron_iterations"])
+        self.add_argument(
+            "--sdp_no_learn_scale", action="store_false", dest="sdp_learn_scale", default=True,
+            help="Enable/disable learning the scale of the affine image (affine-image mode, "
+                 "adam, no Perron iterations).",
+            hierarchy=h + ["learn_scale"])
+        self.add_argument(
+            "--sdp_row_smoothing", type=float, default=0.02,
+            help="Relative temperature smoothing the largest row of the affine-image term in "
+                 "adam steps; 0 disables it.",
+            hierarchy=h + ["row_smoothing"])
+        self.add_argument(
+            "--sdp_g_form", choices=["free", "alpha-crown"], default="free",
+            help="Form of the ReLU coefficient g with adam: free or alpha-crown.",
+            hierarchy=h + ["g_form"])
+        self.add_argument(
+            "--sdp_no_relu_upper_line", action="store_false", dest="sdp_relu_upper_line",
+            default=True,
+            help="Enable/disable the upper line of unstable ReLU neurons with adam.",
+            hierarchy=h + ["relu_upper_line"])
+        self.add_argument(
+            "--sdp_iterations", type=int, default=10000,
+            help="Optimizer steps for the final bound of the root call.",
+            hierarchy=h + ["iterations", "final"])
+        self.add_argument(
+            "--sdp_intermediate_iterations", type=int, default=2000,
+            help="Optimizer steps for each recursive intermediate bound.",
+            hierarchy=h + ["iterations", "intermediate"])
+        self.add_argument(
+            "--sdp_child_iterations", type=int, default=1000,
+            help="Optimizer steps for a branch-and-bound child.",
+            hierarchy=h + ["iterations", "child"])
+        self.add_argument(
+            "--sdp_child_max_time", type=float, default=30.0,
+            help="Maximum time in seconds of SDP-CROWN for one batch of branch-and-bound domains.",
+            hierarchy=h + ["child_max_time"])
+        self.add_argument(
+            "--sdp_intermediate_batch_size", type=int, default=64,
+            help="Intermediate bounds optimized together by split-pdhg.",
+            hierarchy=h + ["intermediate_batch_size"])
+        self.add_argument(
+            "--sdp_alpha_rounds", type=int, default=0,
+            help="Rounds alternating alpha-CROWN and split-pdhg steps (smooth activations); "
+                 "0 disables them.",
+            hierarchy=h + ["alpha_rounds"])
 
         h = ["solver", "invprop"]
         self.add_argument("--apply_output_constraints_to", type=str, nargs='*', default=[],
@@ -672,7 +830,8 @@ class ConfigHandler:
 
         h = ["bab", "cut", "biccos"]
         self.add_argument("--biccos_cuts", action='store_true',
-                          help='BICCOS z cuts from the Branch and Bound process.',
+                          help='Infer cuts from zero-point ReLU splits. Active specification rows '
+                               'within each disjunct must share the same RHS.',
                           hierarchy=h + ["enabled"])
         self.add_argument("--biccos_disable_auto_param", action='store_false',
                           help='BICCOS auto start the mts and set parameters.',
@@ -1169,9 +1328,20 @@ class ConfigHandler:
     def update_arguments(self):
         """Adaptively tune arguments."""
 
-        if (self["specification"]["norm"] != torch.inf
+        sdp = self["solver"]["sdp-crown"]
+        for key in ("sectors", "quadratic_bounds", "linear_bounds"):
+            count = sdp["constraints"][key]
+            if count is None and key == "sectors":
+                continue
+            if isinstance(count, bool) or not isinstance(count, int) or count < 0:
+                raise ValueError(
+                    f'solver.sdp-crown.constraints.{key} must be a nonnegative integer'
+                    + (' or null.' if key == 'sectors' else '.'))
+
+        if (self["specification"]["norm"] not in (torch.inf, 2)
             and self["attack"]["pgd_order"] != "skip"):
-            print('Only Linf-norm attack is supported, the pgd_order will be changed to skip')
+            print('Only Linf-norm and L2-norm attacks are supported, '
+                  'the pgd_order will be changed to skip')
             self["attack"]["pgd_order"] = "skip"
 
     def add_argument(self, *args, **kwargs):

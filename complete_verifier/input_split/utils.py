@@ -65,5 +65,5 @@ class Timer:
 class Stats:
     def __init__(self):
         self.visited = 0  # number of domains bounded in BaB
-        self.storage_depth = 0  # maximum possible splits per BaB round
+        self.storage_depth = 0  # number of candidate split dimensions per domain
         self.timer = Timer()

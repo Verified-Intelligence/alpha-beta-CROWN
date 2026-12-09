@@ -161,9 +161,10 @@ def _clip_main_fn(x_L: Tensor, x_U: Tensor, lA:Tensor, lbias: Union[Tensor, None
         curr_x = (thresholds - concrete_minus_one) / lA
         # concrete_minus_one and curr_x: (b=batch, s=num_spec, n=input_dim)
 
-        # Sort solutions appropriately
-        x_U_candidates = torch.where(lA > 0, curr_x, torch.inf)
-        x_L_candidates = torch.where(lA < 0, curr_x, -torch.inf)
+        # A coordinate keeps its previous endpoint when its candidate overflows.
+        finite = torch.isfinite(curr_x)
+        x_U_candidates = torch.where(finite & (lA > 0), curr_x, torch.inf)
+        x_L_candidates = torch.where(finite & (lA < 0), curr_x, -torch.inf)
 
         # Update new_x_U(L)
         x_U = torch.min(x_U_candidates.amin(dim=1), x_U)
@@ -218,7 +219,8 @@ def clip_domains(
         # if lbias is not given, we cannot concretize dm_lb, so we assume it is already correct
         assert lbias is not None, "lbias must be given if dm_lb is not given"
 
-    certified_mask = (dm_lb > thresholds).any(1)
+    # Only finite row bounds can certify a domain.
+    certified_mask = (torch.isfinite(dm_lb) & (dm_lb > thresholds)).any(1)
     num_verified = certified_mask.sum().item()
     unresolved_mask = torch.logical_not(certified_mask)
     num_unverified = batches - num_verified

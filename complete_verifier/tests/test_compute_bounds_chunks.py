@@ -125,7 +125,7 @@ def _build_net_and_domain(device, batch, in_dim, hidden, out_dim, num_spec):
     ub_dict[net.final_name] = (lb + 1.0).detach()
 
     alphas_ref = {}
-    for node in net.net.get_enabled_opt_act():
+    for node in net.net.get_enabled_alpha_activations():
         if net.final_name in node.alpha:
             n = node.alpha[net.final_name].shape[-1]
         elif node.alpha:
@@ -155,7 +155,7 @@ def _build_net_and_domain(device, batch, in_dim, hidden, out_dim, num_spec):
 
 def _reset_alpha(net, alphas_ref, batch):
     """Re-attach fresh batch-replicated alpha tensors to the net nodes."""
-    for node in net.net.get_enabled_opt_act():
+    for node in net.net.get_enabled_alpha_activations():
         if node.name in alphas_ref:
             node.alpha = {
                 sn: a.repeat(1, 1, batch, 1).detach().requires_grad_(True)

@@ -278,7 +278,7 @@ class TestPruneAfterCROWNInit(unittest.TestCase):
         # Create mocks
         mock_net = MagicMock()
         mock_net.final_name = 'output'
-        mock_net.get_enabled_opt_act.return_value = []
+        mock_net.get_enabled_alpha_activations.return_value = []
 
         mock_x = MagicMock()
         mock_x.ptb = MagicMock()
@@ -311,7 +311,7 @@ class TestPruneAfterCROWNInit(unittest.TestCase):
 
         mock_net = MagicMock()
         mock_net.final_name = 'output'
-        mock_net.get_enabled_opt_act.return_value = []
+        mock_net.get_enabled_alpha_activations.return_value = []
 
         mock_x = MagicMock()
         mock_x.ptb = MagicMock()
@@ -439,7 +439,7 @@ class TestPruneAfterCROWNAttributes(unittest.TestCase):
 
         mock_net = MagicMock()
         mock_net.final_name = 'output'
-        mock_net.get_enabled_opt_act.return_value = []
+        mock_net.get_enabled_alpha_activations.return_value = []
 
         mock_x = MagicMock()
         mock_x.ptb = MagicMock()
@@ -470,7 +470,7 @@ class TestPruneAfterCROWNAttributes(unittest.TestCase):
 
         mock_net = MagicMock()
         mock_net.final_name = 'output'
-        mock_net.get_enabled_opt_act.return_value = []
+        mock_net.get_enabled_alpha_activations.return_value = []
 
         mock_x = MagicMock()
         mock_x.ptb = MagicMock()

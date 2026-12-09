@@ -18,6 +18,7 @@ import sys
 import unittest
 from unittest.mock import MagicMock, patch
 from collections import defaultdict
+from types import SimpleNamespace
 
 import torch
 import torch.nn as nn
@@ -32,9 +33,11 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import arguments
 arguments.Config.parse_config(args=[], verbose=False)
 
-from auto_LiRPA import BoundedTensor
+from auto_LiRPA import BoundedModule, BoundedTensor
 from auto_LiRPA.perturbations import PerturbationLpNorm
-from auto_LiRPA.utils import stop_criterion_batch_any
+from auto_LiRPA.utils import (
+    stop_criterion_all, stop_criterion_batch_any, stop_criterion_general,
+)
 
 from beta_CROWN_solver import LiRPANet, BatchHandler
 from state import AlphaFullInfoData, AlphaValueData, BetaFullData
@@ -404,6 +407,37 @@ class TestLiRPANetGetSplitNodes(unittest.TestCase):
         net.get_split_nodes()
 
         self.assertIsNotNone(net.split_activations)
+
+
+@pytest.mark.parametrize('relu_only', [False, True])
+def test_phase_depth_tracks_the_bound_graph(monkeypatch, relu_only):
+    """Bound participation, including disabled nonlinear nodes, owns phase exhaustion."""
+    from auto_LiRPA import BoundedModule
+    from auto_LiRPA.bound_ops import BoundRelu, BoundTanh
+    from activation_split.utils import all_nodes_split_mask
+
+    class TwoBranches(nn.Module):
+        def forward(self, x):
+            return torch.relu(x) + torch.tanh(x)
+
+    config = arguments.ConfigHandler()
+    config.construct_config_dict(config.default_args)
+    config['bab']['branching']['nonlinear_split']['relu_only'] = relu_only
+    monkeypatch.setattr(arguments, 'Config', config)
+    x0 = torch.zeros(1, 1)
+    x = BoundedTensor(x0, PerturbationLpNorm(x_L=x0 - 1., x_U=x0 + 1.))
+    for model, expected in (
+            (nn.ReLU(), [False, True, True]),
+            (TwoBranches(), [False, False, False])):
+        bounded = BoundedModule(model, x0, device='cpu')
+        net = SimpleNamespace(net=bounded, nonlinear_split=True, tot_ambi_nodes=1)
+        targets = [node for node in bounded.nodes()
+                   if isinstance(node, (BoundRelu, BoundTanh))]
+        for target in targets:
+            # Split selection includes the model output even for intermediate targets.
+            bounded.compute_bounds(x=(x,), method='IBP', final_node_name=target.name)
+            LiRPANet.get_split_nodes(net)
+            assert torch.equal(all_nodes_split_mask(net, [0, 1, 2]), torch.tensor(expected))
 
 
 @pytest.fixture
@@ -1110,7 +1144,7 @@ class TestAlphaValueData(unittest.TestCase):
             activation.output_dtype = dtype
             activations.append(activation)
         bounded_module = MagicMock()
-        bounded_module.get_enabled_opt_act.return_value = activations
+        bounded_module.get_enabled_alpha_activations.return_value = activations
         net = MagicMock()
         net.net = bounded_module
         net.device = torch.device('cpu')
@@ -1150,7 +1184,7 @@ class TestAlphaValueData(unittest.TestCase):
             },
         }
         bounded_module = MagicMock()
-        bounded_module.get_enabled_opt_act.return_value = [activation]
+        bounded_module.get_enabled_alpha_activations.return_value = [activation]
         net = MagicMock()
         net.net = bounded_module
         net.device = torch.device('cpu')
@@ -1181,7 +1215,7 @@ class TestAlphaValueData(unittest.TestCase):
         activation.output_dtype = None
         activation.alpha = {}
         bounded_module = MagicMock()
-        bounded_module.get_enabled_opt_act.return_value = [activation]
+        bounded_module.get_enabled_alpha_activations.return_value = [activation]
         net = MagicMock()
         net.net = bounded_module
         net.device = torch.device('cpu')
@@ -1972,6 +2006,84 @@ class TestBatchHandlerClipInAlphaCrown(unittest.TestCase):
         )
 
         self.assertTrue(handler.optimize_disjuncts_separately)
+
+
+@pytest.fixture
+def extension_build_config(monkeypatch):
+    cfg = arguments.ConfigHandler()
+    cfg.parse_config(['--device', 'cpu'], verbose=False)
+    cfg['general']['conv_mode'] = 'matrix'
+    cfg['bab']['branching']['input_split']['enable'] = True
+    cfg['solver']['bound_prop_method'] = 'crown'
+    monkeypatch.setattr(arguments, 'Config', cfg)
+    return cfg
+
+
+def test_build_extension_keeps_objective_bounds_and_specs_aligned(extension_build_config):
+    class ExtensionModule(BoundedModule):
+        pass
+
+    lo = torch.tensor([[.25, .5]])
+    x = BoundedTensor(lo, PerturbationLpNorm(x_L=lo, x_U=lo + .25))
+    c, rhs = torch.eye(2).unsqueeze(0), torch.tensor([[5., 6.]])
+    objective = c.new_tensor([[[0., 1.]]])
+    expected_c = torch.cat((objective, c), dim=1)
+
+    def add_objective(c, rhs):
+        return torch.cat((objective, c), 1), torch.cat((rhs.new_full((1, 1), torch.inf), rhs), 1)
+
+    def root_bounds(lirpa, batch_x, batch_c, **kwargs):
+        stop = lirpa.net.bound_opts['optimize_bound_args']['stop_criterion_func']
+        # The objective is inactive; crossing the first constraint threshold
+        # still settles the conjunction.
+        probes = batch_c.new_tensor([[100., 5., 6.], [0., 5.5, 6.]])
+        assert stop(probes).tolist() == [[False], [True]]
+        return lirpa.net.compute_bounds(x=(batch_x,), C=batch_c, bound_upper=False, **kwargs)
+
+    cfg = extension_build_config
+    cfg.register_extension('example', lambda handler: None, {
+        'bounded_module': ExtensionModule, 'solving_rows': add_objective,
+        'root_bounds': root_bounds,
+    }, lambda handler: True)
+
+    def build():
+        net = LiRPANet(nn.Identity(), [1, 2], device='cpu')
+        lb, _ = net.build(x, c, rhs, stop_criterion_batch_any, bounding_method='crown',
+                          return_A=True, or_spec_size=torch.tensor([2]))
+        return net, lb, net.A_saved[net.final_name][net.net.input_name[0]]
+
+    plain, lb, record = build()
+    assert type(plain.net) is BoundedModule
+    torch.testing.assert_close(lb, lo)
+    torch.testing.assert_close(record['lA'], c)
+
+    with cfg.activated('example'):
+        net, lb, record = build()
+        assert isinstance(net.net, ExtensionModule)
+        torch.testing.assert_close(net.c, expected_c)
+        torch.testing.assert_close(lb, expected_c.matmul(lo.unsqueeze(-1)).squeeze(-1))
+        torch.testing.assert_close(record['lA'], expected_c)
+        torch.testing.assert_close(record['lbias'], torch.zeros_like(lb))
+
+
+@pytest.mark.parametrize('criterion,sizes', [
+    (stop_criterion_general, [2, 2]), (stop_criterion_all, [1, 1, 1, 1]),
+])
+def test_grouped_specs_reject_added_objective_rows(extension_build_config, criterion, sizes):
+    def add_row(c, rhs):
+        return torch.cat((c[:, :1], c), 1), torch.cat((rhs[:, :1], rhs), 1)
+
+    cfg = extension_build_config
+    cfg.register_extension('example', lambda handler: None, {'solving_rows': add_row},
+                           lambda handler: True)
+    lo = torch.zeros(1, 2)
+    x = BoundedTensor(lo, PerturbationLpNorm(x_L=lo, x_U=lo + 1.))
+    c, rhs = torch.ones(1, 4, 2), torch.zeros(1, 4)
+    with cfg.activated('example'):
+        net = LiRPANet(nn.Identity(), [1, 2], device='cpu')
+        with pytest.raises(ValueError, match='OR group sizes must stay aligned'):
+            net.build(x, c, rhs, criterion, bounding_method='crown',
+                      or_spec_size=torch.tensor(sizes))
 
 
 if __name__ == '__main__':

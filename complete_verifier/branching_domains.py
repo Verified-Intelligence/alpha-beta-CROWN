@@ -826,6 +826,7 @@ class ShallowFirstBatchedDomainList(BatchedDomainList):
 
         duplicated_branches = set()
         if len(d['history']) > 1:
+            self.net.biccos.check_phase_histories(d['history'])
             # This block is about keeping track of all domains in this multi-tree. We need to make sure to add the correct
             # splits to self._multi_trees
             # Also, we check if a domain is known to be UNSAT due to some cuts infered from other domains in this batch
@@ -833,9 +834,8 @@ class ShallowFirstBatchedDomainList(BatchedDomainList):
             for branch_id, branch in enumerate(d['history']):
                 branched_nodes = dict()
                 branched_nodes_as_set = set()
-                for layer_name, (nodes, signs, threshs, scores, depths) in branch.items():
-                    for node, sign, thresh, score, depth in zip(nodes, signs, threshs, scores, depths):
-                        assert thresh == 0
+                for layer_name, (nodes, signs, _, scores, depths) in branch.items():
+                    for node, sign, score, depth in zip(nodes, signs, scores, depths):
                         # If these tensores are stored on the GPU, this will be slow.
                         # Therefore, we must ensure they're stored on the CPU instead.
                         assert "cuda" not in node.device.type
@@ -857,7 +857,10 @@ class ShallowFirstBatchedDomainList(BatchedDomainList):
                         branched_nodes_as_set.add((layer_name, node, sign))
                 assert len(branched_nodes_as_set) == len(branched_nodes)
                 sorted_domain = sorted(list(branched_nodes_as_set))
-                arelu_decision = [[self.net.biccos.key_mapping[layer_name], node_id] for layer_name, node_id, _ in sorted_domain]
+                arelu_decision = [
+                    [self.net.biccos.relu_indices[layer_name], node_id]
+                    for layer_name, node_id, _ in sorted_domain
+                ]
                 arelu_coeffs = [coeff for _, _, coeff in sorted_domain]
                 potential_cut = self.net.biccos.generate_cut(
                     relu_activation_decision=arelu_decision,

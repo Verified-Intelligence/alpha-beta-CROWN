@@ -73,7 +73,7 @@ class UnsortedInputDomainList(InputDomainList):
         """
         The initialization method for the UnsortedInputDomainList class.
         
-        :param storage_depth:       The maximum number of splits we could use in input BaB
+        :param storage_depth:       The number of candidate split dimensions stored per domain
         :param output_device:       The default device storing accessed data. Complete domain data is always stored on 'cpu'.
         :param use_alpha:           True if we must also store alpha parameters
         :param sort_index:          The index along which to sort the domains
@@ -149,7 +149,7 @@ class UnsortedInputDomainList(InputDomainList):
         :param lb: (batch, spec_dim)                    Domain lower bound output
         :param dm_l: (batch, dim_in)                    Input domain lower input bound
         :param dm_u: (batch, dim_in)                    Input domain upper input bound
-        :param alpha:                                   CROWN alpha parameters for domains
+        :param alpha:                                   CROWN alpha mappings, including empty banks
         :param cs: (batch, spec_dim, lA_rows)           specification matrix
         :param threshold: (batch, spec_dim)             Threshold to verify specification with
         :param lA: (batch, lA_rows or spec_dim, dim_in) CROWN lA coefficient matrix
@@ -188,18 +188,16 @@ class UnsortedInputDomainList(InputDomainList):
         alpha_filt = {}
         if use_alpha and batch_filt > 0:
             with torch.no_grad():
-                # alpha may have different decive from other tensors.
-                # In get_lower_bound_naive() we transfer alpha to cpu and float16.
-                alpha_device = next(iter(next(iter(alpha.values())).values())).device
-                if isinstance(remaining_index, Tensor):
-                    remaining_index_for_alpha = remaining_index.to(alpha_device)
-                else:
-                    remaining_index_for_alpha = remaining_index
-                for key0 in alpha.keys():
-                    alpha_filt[key0] = {}
-                    for key1 in alpha[key0].keys():
-                        # alpha[key0][key1] has shape (alpha_size, prod(start_node_shape), batch_size, node_size)
-                        alpha_filt[key0][key1] = alpha[key0][key1][:, :, remaining_index_for_alpha]
+                alpha_index = remaining_index
+                for layer_name, layer_alpha in alpha.items():
+                    alpha_filt[layer_name] = {}
+                    for start_name, values in layer_alpha.items():
+                        # Stored alpha may be on CPU while domain indices are
+                        # on CUDA. Reuse the index on each tensor's device.
+                        if isinstance(alpha_index, Tensor):
+                            alpha_index = alpha_index.to(values.device)
+                        # Alpha's batch axis is 2; its other axes stay intact.
+                        alpha_filt[layer_name][start_name] = values[:, :, alpha_index]
 
         threshold_filt = threshold[remaining_index]
         lA_filt = lA[remaining_index] if lA is not None else None
@@ -524,7 +522,7 @@ class UnsortedMultiSpecInputDomainList(InputDomainList):
         :param or_spec_size:        A tensor containing the unique specification dimensions we may support
         :param input_shape:         The shape of the input to the network
         :param output_dim:          The output dimension of the network before applying C
-        :param storage_depth:       The maximum number of splits we could use in input BaB
+        :param storage_depth:       The number of candidate split dimensions stored per domain
         :param output_device:       The default device storing accessed data. Complete domain data is always stored on 'cpu'.
         :param use_alpha:           True if we must also store alpha parameters
         :param sort_descending:     If True, domains will get sorted in descending order w.r.t. their lower bounds
@@ -857,6 +855,8 @@ class UnsortedMultiSpecInputDomainList(InputDomainList):
         output_device = self.output_device
         # get the top k margins and indices for each domain list
         local_topk_inner_indices, local_topk_margins, local_topk_num = [], [], []
+        # Original bucket IDs, aligned with the candidate counts in local_topk_num.
+        nonempty_dl_indices = []
         for i, domain_list in enumerate(self.spec_domain_lists):
             if len(domain_list) > 0:
                 curr_indices, curr_margins = domain_list.get_topk_indices(
@@ -865,6 +865,7 @@ class UnsortedMultiSpecInputDomainList(InputDomainList):
                 local_topk_inner_indices.append(curr_indices)
                 local_topk_margins.append(curr_margins)
                 local_topk_num.append(curr_indices.shape[0])
+                nonempty_dl_indices.append(i)
 
         # local_topk_inner_indices: inner indices of the top k margins for each domain list
         # local_topk_margins: top k margins for each domain list
@@ -872,7 +873,7 @@ class UnsortedMultiSpecInputDomainList(InputDomainList):
         local_topk_inner_indices = torch.cat(local_topk_inner_indices, dim=0).to(output_device)
         local_topk_margins = torch.cat(local_topk_margins, dim=0).to(output_device)
         local_topk_dl_indices = torch.repeat_interleave(
-            torch.arange(len(local_topk_num), device=output_device),
+            torch.tensor(nonempty_dl_indices, device=output_device),
             torch.tensor(local_topk_num, device=output_device),
         )
 

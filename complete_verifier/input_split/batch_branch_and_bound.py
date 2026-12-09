@@ -154,11 +154,12 @@ def batch_verification_input_split(
             stats.timer.start('split')
             # This workload consists of all pending items (num_unverified_domains + len(d))
             # but it will not exceed the system's batch limit.
-            if not input_split_args["compare_with_old_bounds"]:
-                dm_lb = None
+            # Queued children inherit the freshly computed parent lower bounds.
             x_L, x_U, cs, thresholds, dm_lb, alphas, spec_sizes, lA, lbias, constraints = input_split_and_repeat(
                     x_L, x_U, num_unverified_domains, shape, split_idx, split_partitions,
-                    split_hint, cs, thresholds, dm_lb, alphas, spec_sizes, lA, lbias, constraints)
+                    split_hint, cs, thresholds, dm_lb, alphas, spec_sizes,
+                    lA if enable_clip_domains else None,
+                    lbias if enable_clip_domains else None, constraints)
             stats.timer.add('split')
 
             # --- CLIP STEP (Reordered) (If required) --- #
@@ -260,6 +261,11 @@ def input_bab_parallel(net: LiRPANet, x: BoundedTensor, c: Tensor, rhs: Tensor,
     """Run input split bab.
 
     """
+    driver = arguments.Config.hook('input_bab')
+    if driver is not None:
+        return driver(net, x, c, rhs, or_spec_size, reference_dict=reference_dict,
+                      timeout=timeout, max_iterations=max_iterations, vnnlib=vnnlib,
+                      return_domains=return_domains, index=index)
     stats = Stats()
     start = time.time()
 
@@ -385,11 +391,16 @@ def input_bab_parallel(net: LiRPANet, x: BoundedTensor, c: Tensor, rhs: Tensor,
     max_depth = max(int(math.log(max(min_batch_size, 1)) // math.log(split_partitions)), 1)
     stats.storage_depth = min(max_depth, dm_l.shape[-1])
 
-    # get lA if needed
-    lA = ret['lA'].get(net.net.input_name[0], None) # IF bound_prop_method is IBP, lA is None
+    # The reference may omit input coefficients, including after IBP.
+    lA = ret['lA'].get(net.net.input_name[0])
     if lA is None:
-        assert branching_method != "sb", "sb heuristic cannot be used without lA."
-        assert not use_clip_domains, "clip domains cannot be used without lA."
+        if use_clip_domains:
+            raise ValueError('Input clipping requires input coefficients (lA).')
+        if branching_method == "sb":
+            # Longest-edge branching uses box geometry, so subsequent bounds
+            # can also omit coefficient queries for this BaB run.
+            branching_method = "naive"
+            print('Root input coefficients are unavailable; using longest-edge branching.')
 
     alphas = {}
     if use_alpha:
@@ -424,7 +435,8 @@ def input_bab_parallel(net: LiRPANet, x: BoundedTensor, c: Tensor, rhs: Tensor,
         )
     if use_reordered_bab:
         # filter out verified subdomains
-        lbias = deconstruct_bias(dm_l, dm_u, lA, global_lb)
+        lbias = (deconstruct_bias(dm_l, dm_u, lA, global_lb)
+                 if use_clip_domains else None)
 
         constraints = None
         # Construct constraints matrices if use complete clip.
@@ -444,7 +456,8 @@ def input_bab_parallel(net: LiRPANet, x: BoundedTensor, c: Tensor, rhs: Tensor,
         # perform the initial split on the domains
         dm_l, dm_u, c, rhs, global_lb, alphas, spec_sizes, lA, lbias, constraints = input_split_and_repeat(
             dm_l, dm_u, num_unverified_domains, x.shape, split_idx, split_partitions, split_hint,
-            c, rhs, global_lb, alphas, spec_sizes, lA, lbias, constraints)
+            c, rhs, global_lb, alphas, spec_sizes,
+            lA if use_clip_domains else None, lbias if use_clip_domains else None, constraints)
         # shrink the initial dm_l and dm_u
         if use_clip_domains:
             dm_l, dm_u = clip_domains(dm_l, dm_u, rhs, lA, lbias, calculate_volume=clip_calculate_volume_metrics)

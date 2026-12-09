@@ -18,6 +18,8 @@ import copy
 import os
 import sys
 import time
+from types import SimpleNamespace
+
 import pytest
 import torch
 import numpy as np
@@ -374,6 +376,78 @@ class TestGeneralBaB:
         # Reset
         arguments.Config['debug']['lp_test'] = None
 
+    @pytest.mark.parametrize(
+        'max_iterations,timeout,solve_status,expected_status,expected_visited', [
+            pytest.param(0, 10., 'normal_exit', 'unknown', 0, id='zero-budget'),
+            pytest.param(1, 10., 'normal_exit', 'unknown', 1, id='iteration-limit'),
+            pytest.param(2, 10., 'normal_exit', 'safe', 2, id='queue-exhausted'),
+            pytest.param(None, 10., 'normal_exit', 'unknown', 1, id='configured-limit'),
+            pytest.param(-1, 10., 'normal_exit', 'safe', 2, id='unlimited'),
+            pytest.param(2, 0.5, 'normal_exit', 'unknown', 1, id='timeout'),
+            pytest.param(1, 10., 'all_node_split_LP_unsafe', 'unsafe_bab', 1,
+                         id='counterexample'),
+            pytest.param(1, 10., 'all_node_split_unknown', 'unknown', 1,
+                         id='split-exhausted'),
+        ])
+    def test_general_bab_termination_status(
+            self, monkeypatch, max_iterations, timeout, solve_status,
+            expected_status, expected_visited):
+        """Safety requires an exhausted queue; budgets and early exits keep their status."""
+        import arguments
+
+        config = arguments.ConfigHandler()
+        config.construct_config_dict(config.default_args)
+        config['bab']['max_iterations'] = 1
+        config['solver']['batch_size'] = 1
+        config['solver']['auto_enlarge_batch_size'] = False
+        monkeypatch.setattr(arguments, 'Config', config)
+        import activation_split.bab_bootstrap as bootstrap
+
+        net = self._create_mock_net()
+        net.x, net.c = torch.zeros(1, 1), torch.ones(1, 1, 1)
+        net.net.split_nodes = net.net.layers_requiring_bounds = []
+        ret = net.build_with_refined_bounds.return_value
+        ret['global_lb'] = torch.tensor([[-0.1]])
+        ret['lower_bounds'] = {
+            '/input': torch.tensor([[-1.]]), '/output': ret['global_lb']}
+        ret['upper_bounds'] = {
+            '/input': torch.tensor([[1.]]), '/output': ret['global_ub']}
+
+        # Two unresolved domains require two rounds with batch size one.
+        pending = [None, None]
+        domains = MagicMock()
+        domains.__len__.side_effect = lambda: len(pending)
+        # Each solve consumes one second on a deterministic clock.
+        clock = [0.]
+        monkeypatch.setattr(bootstrap.time, 'time', lambda: clock[0])
+
+        def solve(*, mutable_args, **_kwargs):
+            mutable_args.stats.visited += 1
+            clock[0] += 1.
+            return SimpleNamespace(early_exit_status=solve_status)
+
+        def postprocess(*_args):
+            pending.pop()
+            lower = -0.1 if pending else float('inf')
+            return SimpleNamespace(exit_status='normal', global_lb=torch.tensor([lower]))
+
+        with patch.multiple(
+                bootstrap,
+                BatchedDomainList=MagicMock(return_value=domains),
+                get_unstable_neurons=MagicMock(return_value=(ret['mask'], 5)),
+                get_branching_heuristic=MagicMock(),
+                compute_first_iteration_decision=MagicMock(),
+                branch_and_bound_preprocess=MagicMock(
+                    return_value=SimpleNamespace(exit_status='normal')),
+                branch_and_bound_solve=solve,
+                branch_and_bound_postprocess=postprocess):
+            _, visited, status, _ = bootstrap.general_bab(
+                net, net.x, net.c, torch.zeros(1, 1), reference_dict={},
+                max_iterations=max_iterations, timeout=timeout)
+
+        assert status == expected_status
+        assert visited == expected_visited
+
     @patch('activation_split.bab_bootstrap.compute_first_iteration_decision')
     @patch('activation_split.bab_bootstrap.get_unstable_neurons')
     @patch('activation_split.bab_bootstrap.BatchedDomainList')
@@ -631,6 +705,230 @@ class TestPruneAlphas:
 
         result = prune_alphas(alphas, start_nodes)
         assert result == {}
+
+
+@pytest.fixture
+def activation_bab_config(monkeypatch):
+    """Use isolated CPU settings for activation-stage control flow."""
+    import arguments
+
+    config = arguments.ConfigHandler()
+    config.construct_config_dict(config.default_args)
+    config['general']['device'] = 'cpu'
+    config['solver']['batch_size'] = 1
+    config['bab']['mixed_precision']['enable_tf32_branching_decision'] = False
+    monkeypatch.setattr(arguments, 'Config', config)
+    return config
+
+
+@pytest.mark.parametrize('relu_graph', [False, True])
+def test_precompute_keeps_repeated_nonlinear_splits(activation_bab_config, relu_graph):
+    """A nonlinear coordinate stays eligible after reaching the initial phase count."""
+    from activation_split.decision_precompute import precompute_decision
+    from auto_LiRPA.bound_ops import BoundRelu, BoundTanh
+    from heuristics.decision_types import BranchingDecisions
+    from state import AlphaValueData, BatchedlA, WorkingIntermBoundsInfo
+    from utils import Timer
+
+    activation = BoundRelu(options={}) if relu_graph else BoundTanh(options={})
+    net = SimpleNamespace(
+        net=SimpleNamespace(nodes=lambda: []), final_name='out', timer=Timer(),
+        split_depth_is_finite=relu_graph, tot_ambi_nodes=1,
+        split_activations={'pre': [(activation, 0)]})
+    # These are successive right children: [-1, 1], [0, 1], [0.5, 1].
+    lower = torch.tensor([[-1.], [0.], [0.5]])
+    upper = torch.ones(3, 1)
+    interm = WorkingIntermBoundsInfo.from_two_dicts({'pre': lower}, {'pre': upper})
+
+    def choose_coordinate(domains, _split_depth, **_kwargs):
+        points = (domains['lower_bounds']['pre'] + domains['upper_bounds']['pre']) / 2
+        batch = points.shape[0]
+        return BranchingDecisions([[0, 0]] * batch, points.flatten(), 1, batch)
+
+    decisions, _ = precompute_decision(
+        net, torch.full((3, 2), -1.), torch.ones(3, 2), interm,
+        masked_lAs=BatchedlA({}), working_alpha=AlphaValueData({}),
+        domain_beta_this_iter=[{}, {}, {}], depths=[0, 1, 2],
+        thresholds=torch.zeros(3, 2), history=[{}, {}, {}], c=torch.ones(3, 2, 1),
+        batch_size=3, batch_device_limit=3, domain_clip_scorer=None,
+        branching_heuristic=SimpleNamespace(compute_branching_decisions=choose_coordinate),
+        precompute_bfs_flag=False, enable_clip_domains=False)
+
+    valid = torch.tensor(decisions.branching_decision)[:, 0] >= 0
+    expected = torch.tensor([True, False, False] if relu_graph else [True, True, True])
+    assert torch.equal(valid, expected)
+    torch.testing.assert_close(
+        decisions.branching_points[expected], torch.tensor([0., 0.5, 0.75])[expected])
+
+
+@pytest.mark.parametrize('relu_graph', [False, True])
+@pytest.mark.parametrize('use_lp', [False, True])
+@pytest.mark.parametrize('depth', [0, 1, 2], ids=['before-count', 'at-count', 'past-count'])
+def test_solve_stage_depth_exhaustion(
+        activation_bab_config, monkeypatch, relu_graph, use_lp, depth):
+    """Only ReLU phase exhaustion triggers the fully-split exit or LP path."""
+    from activation_split import stage_solve
+
+    activation_bab_config['solver']['beta-crown']['all_node_split_LP'] = use_lp
+    net = SimpleNamespace(
+        split_depth_is_finite=relu_graph, tot_ambi_nodes=1,
+        domain_clipper=None, final_name='out', solver_model_initialized=relu_graph)
+    core = SimpleNamespace(lb=torch.full((2, 2), -1.), ub=torch.ones(2, 2),
+                           working_interm_bounds=None,
+                           branching_decision=SimpleNamespace(split_depth=1))
+    monkeypatch.setattr(stage_solve, 'update_bounds_core', lambda **_kwargs: core)
+    lp_domains = []
+
+    def verify_phases(_net, domains, *_args, **_kwargs):
+        lp_domains.extend(domains['depths'])
+        return False
+
+    monkeypatch.setattr(stage_solve, 'batch_verification_all_node_split_LP', verify_phases)
+    packet = SimpleNamespace(
+        preResults=SimpleNamespace(d_dict={
+            'depths': [depth, depth], 'thresholds': torch.zeros(2, 2)}),
+        iter_idx=1, num_visited_domains=2, device_batch_limit=2)
+    result = stage_solve.branch_and_bound_solve(
+        net, packet, SimpleNamespace(domain_clip_scorer=None, branching_heuristic=None),
+        SimpleNamespace(stats=SimpleNamespace(visited=2)))
+
+    fully_split = relu_graph and depth >= 1
+    expected_status = 'all_node_split_unknown' if fully_split and not use_lp else 'normal_exit'
+    assert result.early_exit_status == expected_status
+    assert lp_domains == ([depth, depth] if fully_split and use_lp else [])
+
+
+@pytest.mark.parametrize('filter_enabled, use_lp, lower, clip_domains', [
+    pytest.param(False, False, [[0.]], False, id='unfiltered'),
+    pytest.param(True, False, [[0.]], False, id='filtered'),
+    pytest.param(True, True, [[0.]], False, id='lp-enabled'),
+    pytest.param(True, True, [[0.], [-1.]], True, id='partly-exhausted-with-clipping'),
+])
+def test_relu_only_candidate_exhaustion_returns_unknown(
+        activation_bab_config, monkeypatch, filter_enabled, use_lp, lower, clip_domains):
+    """A mixed graph stops when its enabled ReLU candidates are exhausted."""
+    from activation_split import stage_solve
+    from activation_split.decision_precompute import precompute_decision
+    from auto_LiRPA import BoundedModule, BoundedTensor, PerturbationLpNorm
+    from beta_CROWN_solver import LiRPANet
+    from domain_clipper import DomainClipScorer
+    from heuristics.nonlinear import NonlinearBranching
+    from state import AlphaValueData, BatchedlA, WorkingIntermBoundsInfo
+    from utils import Timer
+
+    class MixedActivations(torch.nn.Module):
+        def forward(self, x):
+            return torch.relu(x) + torch.tanh(x)
+
+    config = activation_bab_config
+    config['solver']['beta-crown']['all_node_split_LP'] = use_lp
+    split_args = config['bab']['branching']['nonlinear_split']
+    split_args['relu_only'] = True
+    split_args['filter'] = filter_enabled
+    lower = torch.tensor(lower)
+    upper = torch.ones_like(lower)
+    x0 = torch.zeros_like(lower)
+    bounded = BoundedModule(MixedActivations(), x0, device='cpu')
+    x = BoundedTensor(x0, PerturbationLpNorm(x_L=lower, x_U=upper))
+    bounded.compute_bounds(x=(x,), method='IBP')
+    net = SimpleNamespace(
+        net=bounded, nonlinear_split=True, tot_ambi_nodes=1, timer=Timer(),
+        final_name=bounded.final_name, domain_clipper=None,
+        solver_model_initialized=False)
+    LiRPANet.get_split_nodes(net)
+    net.split_nodes = bounded.split_nodes
+    heuristic = NonlinearBranching(net, **split_args)
+    interm = WorkingIntermBoundsInfo.from_two_dicts(
+        {node.name: node.lower for node in net.split_nodes},
+        {node.name: node.upper for node in net.split_nodes})
+    batch = lower.shape[0]
+    lb = torch.full((batch, 1), -1.)
+    thresholds = torch.zeros_like(lb)
+    clip_scorer = DomainClipScorer(net.final_name, {}, topk_objective=1)
+    decisions, _ = precompute_decision(
+        net, lb, torch.ones_like(lb), interm,
+        masked_lAs=BatchedlA({}), working_alpha=AlphaValueData({}),
+        domain_beta_this_iter=[{} for _ in range(batch)], depths=[1] * batch,
+        thresholds=thresholds, history=[{} for _ in range(batch)],
+        c=torch.ones(batch, 1, 1), batch_size=batch, batch_device_limit=batch,
+        domain_clip_scorer=clip_scorer, branching_heuristic=heuristic,
+        precompute_bfs_flag=False, enable_clip_domains=clip_domains)
+    assert decisions.split_depth == 0
+    assert decisions.branching_decision == []
+
+    core = SimpleNamespace(lb=lb, ub=torch.ones_like(lb),
+                           working_interm_bounds=interm, branching_decision=decisions)
+    monkeypatch.setattr(stage_solve, 'update_bounds_core', lambda **_kwargs: core)
+    packet = SimpleNamespace(
+        preResults=SimpleNamespace(d_dict={
+            'depths': [1] * batch, 'thresholds': thresholds}),
+        iter_idx=1, num_visited_domains=2 * batch, device_batch_limit=batch)
+    result = stage_solve.branch_and_bound_solve(
+        net, packet, SimpleNamespace(domain_clip_scorer=None, branching_heuristic=heuristic),
+        SimpleNamespace(stats=SimpleNamespace(visited=2 * batch)))
+    assert result.early_exit_status == 'all_node_split_unknown'
+    torch.testing.assert_close(result.coreResults.lb, torch.full((batch, 1), -1.))
+
+
+@pytest.mark.parametrize('lower', [[], [[1., -1.]], [[1., -1.], [-1., 1.]]])
+def test_exhausted_candidates_preserve_verified_exit(
+        activation_bab_config, monkeypatch, lower):
+    """Empty batches and domains with a proved specification finish normally."""
+    from activation_split import stage_solve
+
+    lb = torch.tensor(lower).reshape(-1, 2)
+    core = SimpleNamespace(lb=lb, ub=torch.full_like(lb, torch.inf),
+                           working_interm_bounds=None,
+                           branching_decision=SimpleNamespace(split_depth=0))
+    monkeypatch.setattr(stage_solve, 'update_bounds_core', lambda **_kwargs: core)
+    net = SimpleNamespace(
+        split_depth_is_finite=False, tot_ambi_nodes=1,
+        domain_clipper=None, final_name='out')
+    packet = SimpleNamespace(
+        preResults=SimpleNamespace(d_dict={
+            'depths': [1] * len(lb), 'thresholds': torch.zeros_like(lb)}),
+        iter_idx=1, num_visited_domains=2, device_batch_limit=2)
+    result = stage_solve.branch_and_bound_solve(
+        net, packet, SimpleNamespace(domain_clip_scorer=None, branching_heuristic=None),
+        SimpleNamespace(stats=SimpleNamespace(visited=2)))
+    assert result.early_exit_status == 'normal_exit'
+
+
+@pytest.mark.parametrize('depths, lower, unsafe, expected_status', [
+    pytest.param([1, 1], [[1.], [1.]], False, 'normal_exit', id='lp-verifies-all'),
+    pytest.param([1, 0], [[1.], [-1.]], False, 'all_node_split_unknown',
+                 id='lp-leaves-exhausted-partial-domain'),
+    pytest.param([1, 0], [[-1.], [-1.]], True, 'all_node_split_LP_unsafe',
+                 id='lp-finds-counterexample'),
+])
+def test_exhausted_candidates_preserve_lp_result(
+        activation_bab_config, monkeypatch, depths, lower, unsafe, expected_status):
+    """LP outcomes determine whether exhausted ReLU domains still need an unknown exit."""
+    from activation_split import stage_solve
+
+    activation_bab_config['solver']['beta-crown']['all_node_split_LP'] = True
+    core = SimpleNamespace(lb=torch.full((2, 1), -1.), ub=torch.ones(2, 1),
+                           working_interm_bounds=None,
+                           branching_decision=SimpleNamespace(split_depth=0))
+    monkeypatch.setattr(stage_solve, 'update_bounds_core', lambda **_kwargs: core)
+
+    def refine_phases(_net, _domains, bounds, *_args, **_kwargs):
+        bounds['lower_bounds']['out'].copy_(torch.tensor(lower))
+        return unsafe
+
+    monkeypatch.setattr(stage_solve, 'batch_verification_all_node_split_LP', refine_phases)
+    net = SimpleNamespace(
+        split_depth_is_finite=True, tot_ambi_nodes=1, solver_model_initialized=True,
+        domain_clipper=None, final_name='out')
+    packet = SimpleNamespace(
+        preResults=SimpleNamespace(d_dict={
+            'depths': depths, 'thresholds': torch.zeros(2, 1)}),
+        iter_idx=1, num_visited_domains=2, device_batch_limit=2)
+    result = stage_solve.branch_and_bound_solve(
+        net, packet, SimpleNamespace(domain_clip_scorer=None, branching_heuristic=None),
+        SimpleNamespace(stats=SimpleNamespace(visited=2)))
+    assert result.early_exit_status == expected_status
+    torch.testing.assert_close(result.coreResults.lb, torch.tensor(lower))
 
 
 if __name__ == '__main__':

@@ -30,6 +30,7 @@ from domain_clipper import (
     SubDomainClipDecisions,
 )
 from activation_split.utils import (
+    all_nodes_split_mask,
     mask_tensor_first_dim,
     mask_tensor_first_dim_allow_none,
     mask_list,
@@ -107,10 +108,11 @@ def compute_first_iteration_decision(
             branching_reduceop=branch_args["reduceop"],
             timer=timer,
         )
+    split_depth = branching_decisions.split_depth
     domain_decision = BatchFirstBranchingDecisions.from_branching_decision(
         branching_decision=branching_decisions
     )
-    if enable_clip_domains:
+    if enable_clip_domains and split_depth > 0:
         assert domain_clip_scorer is not None
         # make a shallow copy
         copied_first_d = first_d.copy()
@@ -239,7 +241,7 @@ def precompute_decision(
     # Select the domains that need decision precomputeing
     # i. unverified (ensured before passing) AND ii. not all-split
 
-    mask_not_all_split = torch.Tensor(depths).to(device=device) < net.tot_ambi_nodes
+    mask_not_all_split = ~all_nodes_split_mask(net, depths, device=device)
     actual_needed_batch = int(mask_not_all_split.sum().item())
     mask_not_all_split_cpu = mask_not_all_split.to("cpu")
 
@@ -404,7 +406,7 @@ def precompute_decision(
     )
 
     # get decisions for domain clippers
-    if enable_clip_domains:
+    if enable_clip_domains and split_depth > 0:
         net.timer.start("decision_precompute.clip_decision")
         assert domain_clip_scorer is not None
         domain_clip_precompute_d = precompute_d.copy()  # shallow copy.

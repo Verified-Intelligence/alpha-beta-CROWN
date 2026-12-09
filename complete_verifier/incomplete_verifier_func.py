@@ -31,6 +31,18 @@ if TYPE_CHECKING:
     from abcrown import ABCROWN
 
 
+def _sdp_root_fix_interm_bounds():
+    """Root `fix_interm_bounds` of SDP-CROWN: False for recursive intermediate bounds, else None.
+
+    None keeps the default; BaB children keep theirs fixed (`bab.recompute_interm`).
+    """
+    solver = arguments.Config["solver"]
+    if (solver["bound_prop_method"] == "sdp-crown"
+            and solver["sdp-crown"]["intermediate_bounds"] == "recursive"):
+        return False
+    return None
+
+
 def incomplete_verifier(
     self: "ABCROWN", model_ori, interm_bounds=None
 ):
@@ -46,6 +58,9 @@ def incomplete_verifier(
     solving_mode = arguments.Config["solving"]["solving_mode"]
 
     spec_handler = SpecHandler(self.vnnlib_handler)
+    relax = arguments.Config.hook('constraint_tolerance')
+    if relax is not None:
+        spec_handler.rhs = relax(spec_handler.rhs)
     x, c, rhs = spec_handler.x, spec_handler.c, spec_handler.rhs
     or_spec_size = spec_handler.or_spec_size
     stop_criterion = spec_handler.stop_criterion
@@ -75,12 +90,18 @@ def incomplete_verifier(
                     node.mode = "matrix"
     # --------------------- invprop end ---------------------
 
+    # Pass the keyword only when set, so wrappers of build() without it still work.
+    sdp_root_options = {}
+    sdp_fix_interm_bounds = _sdp_root_fix_interm_bounds()
+    if sdp_fix_interm_bounds is not None:
+        sdp_root_options["sdp_fix_interm_bounds"] = sdp_fix_interm_bounds
+
     # main function to build the model and perform incomplete verification
     global_lb, ret = model.build(
         x, c, rhs, stop_criterion, vnnlib_handler=self.vnnlib_handler,
         interm_bounds=interm_bounds, or_spec_size=or_spec_size,
         return_A=getattr(self, "_return_linear_bounds", False),
-        full_alpha_info=True)
+        full_alpha_info=True, **sdp_root_options)
 
     if arguments.Config["general"]["return_optimized_model"]:
         return model, {}

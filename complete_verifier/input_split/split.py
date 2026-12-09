@@ -36,8 +36,10 @@ def input_split_parallel(
     :param x_L:                 The lower bound on the inputs of the subdomains
     :param x_U:                 The upper bound on the inputs of the subdomains
     :param shape:
-    :param split_depth:         How many splits we wish to consider for all subdomains where split_depth <= input_dim
-    :param i_idx:               Input indices to split on for each batch
+    :param split_depth:         Requested number of successive splits
+    :param i_idx:               Ordered split dimensions per domain, shape (batch, candidates).
+                                After one pass, reuse dimensions while all boxes
+                                can be subdivided at the next level.
     :param split_partitions:    Partitions per node. split_partition=2 simply creates a binary tree.
     :param split_hint:          Only valid when split_partitions=2, the domains get split at split_hint rather than the
                                 midpoint
@@ -45,7 +47,8 @@ def input_split_parallel(
 
     :return new_x_L:            The lower bound on the inputs of the new subdomains
     :return new_x_U:            The upper bound on the inputs of the new subdomains
-    :return split_depth:        The depth of the split
+    :return split_depth:        Number of levels applied uniformly to the batch.
+                                No candidates or zero requested levels returns zero.
     """
     # FIXME: this function should not be in this file.
     x_L = x_L.flatten(1)
@@ -54,8 +57,8 @@ def input_split_parallel(
     x_L_cp = x_L.clone()
     x_U_cp = x_U.clone()
 
-    split_depth = min(split_depth, i_idx.size(1))
-    remaining_depth = split_depth
+    num_candidates = i_idx.size(1)
+    actual_depth = 0
     input_dim = x_L.shape[1]
 
     if split_hint is not None:
@@ -67,54 +70,45 @@ def input_split_parallel(
             assert len(split_hint) == input_dim, f"split_dim has dimension {len(split_hint)} when input_dim is {input_dim}"
             split_hint = torch.tensor(split_hint, device=x_L_cp.device, dtype=x_L_cp.dtype)
 
-    while remaining_depth > 0:
-        for i in range(min(input_dim, remaining_depth)):
-            indices = torch.arange(x_L_cp.shape[0])
-            copy_num = x_L_cp.shape[0]//x_L.shape[0]
-            idx = i_idx[:,i].repeat(copy_num).long()
+    for level in range(split_depth if num_candidates else 0):
+        indices = torch.arange(x_L_cp.shape[0])
+        copy_num = x_L_cp.shape[0] // x_L.shape[0]
+        # Partition-major children retain the original parent order.
+        idx = i_idx[:, level % num_candidates].repeat(copy_num).long()
+        lower, upper = x_L_cp[indices, idx], x_U_cp[indices, idx]
+        boundaries = [
+            (p * lower + (split_partitions - p) * upper) / split_partitions
+            for p in range(split_partitions + 1)
+        ]
+        if split_hint is not None:
+            hint = split_hint[idx]
+            boundaries[1] = torch.where(
+                (lower < hint) & (hint < upper), hint, boundaries[1])
 
-            has_crossing = None
-            if split_hint is not None:
-                # find dimensions that have a crossing at split_hint
-                has_crossing = torch.logical_and(x_L_cp[indices, idx] < split_hint[idx], x_U_cp[indices, idx] > split_hint[idx])
+        if level >= num_candidates:
+            # Additional levels require a strict subdivision of every box.
+            # One depth for the batch keeps metadata aligned by repetition.
+            points = torch.stack(boundaries)
+            if not (points[:-1] > points[1:]).all():
+                break
 
-            x_L_cp_list, x_U_cp_list = [], []
-            for partition in range(split_partitions):
-                x_L_cp_tmp = x_L_cp.clone()
-                x_U_cp_tmp = x_U_cp.clone()
+        x_L_cp_list, x_U_cp_list = [], []
+        for lrange, urange in zip(boundaries[1:], boundaries[:-1]):
+            x_L_cp_tmp = x_L_cp.clone()
+            x_U_cp_tmp = x_U_cp.clone()
+            x_L_cp_tmp[indices, idx] = lrange
+            x_U_cp_tmp[indices, idx] = urange
+            x_L_cp_list.append(x_L_cp_tmp)
+            x_U_cp_list.append(x_U_cp_tmp)
 
-                lrange = ((partition + 1) * x_L_cp[indices, idx] +
-                          (split_partitions - partition - 1) * x_U_cp[indices, idx]) / split_partitions
-                urange = (partition * x_L_cp[indices, idx] +
-                          (split_partitions - partition) * x_U_cp[indices, idx]) / split_partitions
-
-                if split_hint is not None:
-                    if partition == 0:
-                        # creating upper subdomains with split_hint
-                        x_L_cp_tmp[indices, idx] = torch.where(has_crossing, split_hint[idx], lrange)
-                        x_U_cp_tmp[indices, idx] = urange
-                    else:
-                        # creating lower subdomains with split_hint
-                        x_L_cp_tmp[indices, idx] = lrange
-                        x_U_cp_tmp[indices, idx] = torch.where(has_crossing, split_hint[idx], urange)
-                else:
-                    x_L_cp_tmp[indices, idx] = lrange
-                    x_U_cp_tmp[indices, idx] = urange
-
-                x_L_cp_list.append(x_L_cp_tmp)
-                x_U_cp_list.append(x_U_cp_tmp)
-
-            x_L_cp = torch.cat(x_L_cp_list)
-            x_U_cp = torch.cat(x_U_cp_list)
-
-        remaining_depth -= min(input_dim, remaining_depth)
-
-    split_depth = split_depth - remaining_depth
+        x_L_cp = torch.cat(x_L_cp_list)
+        x_U_cp = torch.cat(x_U_cp_list)
+        actual_depth += 1
 
     new_x_L = x_L_cp.reshape(-1, *shape[1:])
     new_x_U = x_U_cp.reshape(-1, *shape[1:])
 
-    return new_x_L, new_x_U, split_depth
+    return new_x_L, new_x_U, actual_depth
 
 def get_split_depth(current_domain_num, split_partitions=2):
     """Calculates the recursive split depth to meet a minimum batch size.
@@ -244,7 +238,8 @@ Optional[Tensor], Optional[tuple]]:
     :param x_L:                 The lower bound on the inputs of the subdomains
     :param x_U:                 The upper bound on the inputs of the subdomains
     :param shape:
-    :param i_idx:               Input indices to split on for each batch
+    :param i_idx:               Ordered split dimensions per domain. Further passes
+                                subdivide boxes up to the depth from get_split_depth.
     :param split_partitions:    Partitions per node. split_partition=2 simply creates a binary tree.
     :param split_hint:          Only valid when split_partitions=2, the domains get split at split_hint rather than the
                                 midpoint

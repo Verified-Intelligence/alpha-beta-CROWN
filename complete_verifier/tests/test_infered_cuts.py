@@ -19,12 +19,15 @@ Strengthening) class and related functions for cut inference in neural network
 verification.
 """
 
+import copy
 import json
 import os
 import sys
 import tempfile
 import unittest
 from unittest.mock import MagicMock, patch
+from functools import partial
+from itertools import product
 
 import pytest
 import torch
@@ -133,11 +136,13 @@ def biccos_factory(test_config):
             ret['lower_bounds'][final_key] = torch.randn(batch_size, 1)
             ret['upper_bounds'][final_key] = torch.randn(batch_size, 1) + 1
             ret['lA'][final_key] = torch.randn(batch_size, 1, 1)
-            return BICCOS(ret, torch.tensor([0.0]), final_key), ret, final_key
+            return BICCOS(ret, torch.tensor([0.0]), final_key,
+                          relu_input_names=[f'/relu_{i}/Relu' for i in range(num_layers)]), ret, final_key
         else:
             raise ValueError(f"Unknown mode: {mode}")
 
-        return BICCOS(ret, torch.tensor([0.0]), '/output')
+        return BICCOS(ret, torch.tensor([0.0]), '/output',
+                      relu_input_names=('/relu_0',) if mode == 'with_relu' else ())
 
     return _create
 
@@ -186,6 +191,23 @@ def mock_net_factory():
     return _create
 
 
+@pytest.fixture(params=('lists', 'tensors'))
+def split_history_factory(request):
+    """Create split indices, sides, points, scores, and depths in either form."""
+    def _create(points, sides):
+        count = len(points)
+        fields = (list(range(count)), sides, points, [0.5] * count,
+                  list(range(1, count + 1)))
+        if request.param == 'lists':
+            return fields
+        dtypes = (torch.long, torch.float64, torch.float64,
+                  torch.float64, torch.long)
+        return tuple(torch.tensor(field, dtype=dtype)
+                     for field, dtype in zip(fields, dtypes))
+
+    return _create
+
+
 def make_cut(arelu_decision, arelu_coeffs, bias=0, c=-1):
     """Helper function to create a cut dictionary."""
     return {
@@ -216,36 +238,23 @@ class TestBICCOSInit:
         ret, final_name = mock_ret_factory()
         rhs = torch.tensor([0.0])
 
-        biccos = BICCOS(ret, rhs, final_name)
+        biccos = BICCOS(ret, rhs, final_name, relu_input_names=())
 
         assert biccos.biccos_cuts == []
         assert biccos.cumulative_time == 0
         assert biccos.final_name == final_name
 
-    def test_init_with_positive_rhs(self, mock_ret_factory, test_config):
-        """Test BICCOS initialization with positive rhs."""
+    @pytest.mark.parametrize('sanity_check', (None, 'Full'))
+    def test_cut_store_requires_a_shared_query_threshold(
+            self, mock_ret_factory, test_config, sanity_check):
+        """Each cut store uses one shared proof threshold across domains."""
         from cuts.infered_cuts import BICCOS
 
+        test_config['debug']['sanity_check'] = sanity_check
         ret, final_name = mock_ret_factory()
-        rhs = torch.tensor([0.5])
-
-        biccos = BICCOS(ret, rhs, final_name)
-        # Without sanity check, decision_thresh should be 0
-        assert biccos.decision_thresh == 0
-
-    def test_init_key_mappings(self, mock_ret_factory, test_config):
-        """Test that key mappings are created correctly."""
-        from cuts.infered_cuts import BICCOS
-
-        ret, final_name = mock_ret_factory(num_layers=3)
-        rhs = torch.tensor([0.0])
-
-        biccos = BICCOS(ret, rhs, final_name)
-
-        # Check that all keys are mapped
-        assert len(biccos.key_mapping) == len(ret['lower_bounds'])
-        assert len(biccos.key_mapping_lb) == len(ret['lower_bounds'])
-        assert len(biccos.key_mapping_lA) == len(ret['lA'])
+        rhs = torch.tensor([[0.], [0.5]], dtype=torch.float64)
+        with pytest.raises(NotImplementedError):
+            BICCOS(ret, rhs, final_name, relu_input_names=())
 
     def test_init_bounds_stored(self, mock_ret_factory, test_config):
         """Test that initial bounds are stored correctly."""
@@ -254,7 +263,7 @@ class TestBICCOSInit:
         ret, final_name = mock_ret_factory()
         rhs = torch.tensor([0.0])
 
-        biccos = BICCOS(ret, rhs, final_name)
+        biccos = BICCOS(ret, rhs, final_name, relu_input_names=())
 
         # Check that lb_init and ub_init have correct keys
         assert len(biccos.lb_init) == len(ret['lower_bounds'])
@@ -268,23 +277,9 @@ class TestBICCOSInit:
         ret, final_name = mock_ret_factory(batch_size=batch_size)
         rhs = torch.tensor([0.0])
 
-        biccos = BICCOS(ret, rhs, final_name)
+        biccos = BICCOS(ret, rhs, final_name, relu_input_names=())
 
         assert biccos.remaining_OR_spec_count == batch_size
-
-    def test_init_with_sanity_check_enabled(self, mock_ret_factory, test_config):
-        """Test BICCOS init with sanity check enabled."""
-        import arguments
-        from cuts.infered_cuts import BICCOS
-
-        arguments.Config['debug']['sanity_check'] = 'Full'
-
-        ret, final_name = mock_ret_factory()
-        rhs = torch.tensor([0.5])
-
-        biccos = BICCOS(ret, rhs, final_name)
-        # With sanity check, decision_thresh should be rhs.item()
-        assert biccos.decision_thresh == 0.5
 
 
 class TestGenerateCut:
@@ -375,64 +370,6 @@ class TestGenerateCut:
 
         cut = biccos.generate_cut(c=1)
         assert cut['c'] == 1
-
-
-class TestInferenceCondition:
-    """Tests for BICCOS.inference_condition method."""
-
-    def test_all_verified(self, biccos_factory):
-        """Test condition when all bounds are verified."""
-        biccos = biccos_factory()
-        biccos.decision_thresh = 0
-
-        # All positive - all verified
-        lbs_final = torch.tensor([1.0, 2.0, 3.0, 4.0])
-
-        result = biccos.inference_condition(lbs_final)
-        assert not result
-
-    def test_none_verified(self, biccos_factory):
-        """Test condition when no bounds are verified."""
-        biccos = biccos_factory()
-        biccos.decision_thresh = 0
-
-        # All negative - none verified
-        lbs_final = torch.tensor([-1.0, -2.0, -3.0, -4.0])
-
-        result = biccos.inference_condition(lbs_final)
-        assert not result
-
-    def test_partial_verified(self, biccos_factory):
-        """Test condition when some bounds are verified."""
-        biccos = biccos_factory()
-        biccos.decision_thresh = 0
-
-        # Mixed - some verified
-        lbs_final = torch.tensor([-1.0, 2.0, -3.0, 4.0])
-
-        result = biccos.inference_condition(lbs_final)
-        assert result
-
-    def test_single_verified(self, biccos_factory):
-        """Test condition when exactly one bound is verified."""
-        biccos = biccos_factory()
-        biccos.decision_thresh = 0
-
-        lbs_final = torch.tensor([-1.0, -2.0, -3.0, 1.0])
-
-        result = biccos.inference_condition(lbs_final)
-        assert result
-
-    def test_with_custom_threshold(self, biccos_factory):
-        """Test condition with custom decision threshold."""
-        biccos = biccos_factory()
-        biccos.decision_thresh = 1.0
-
-        # Only values > 1.0 are verified
-        lbs_final = torch.tensor([0.5, 1.5, 0.8, 2.0])
-
-        result = biccos.inference_condition(lbs_final)
-        assert result
 
 
 class TestIsCutAParent:
@@ -993,6 +930,77 @@ class TestSetAutoParams:
         assert not arguments.Config['bab']['cut']['biccos']['multi_tree_branching']['enabled']
 
 
+class TestInferenceSplitPoints:
+    """Phase cuts accept zero-point histories and reject thresholded splits."""
+
+    @pytest.mark.parametrize('inference,beta', (
+        ('original', 1.), ('strengthened', 0.), ('strengthened', 1.)))
+    @pytest.mark.parametrize('point, side', ((2., 1), (-2., -1), (1e-50, 1)))
+    def test_nonzero_points_rejected_before_inference(
+            self, biccos_factory, split_history_factory, inference, point, side, beta):
+        """Every selected split is checked before cut creation or domain weakening.
+
+        A verified branch z >= 2 for ReLU(z) >= 1.5 cannot imply a <= 0:
+        that phase cut would also exclude the counterexample z = 1, a = 1.
+        """
+        biccos = biccos_factory(mode='with_relu')
+        existing_cut = make_cut([[0, 2]], [-1.], bias=-1.)
+        biccos.tmp_cuts = [existing_cut]
+        histories = [
+            {'/relu_0': split_history_factory([0.], [1])},
+            {'/relu_0': split_history_factory([point], [side])},
+        ]
+        lower = torch.full((2, 1), -3.)
+        upper = torch.full((2, 1), 3.)
+        d = {
+            'history': histories,
+            'lower_bounds': {'/relu_0': lower.clone()},
+            'upper_bounds': {'/relu_0': upper.clone()},
+            'depths': [1, 1],
+            'betas': [None, None],
+        }
+        ret = {'betas': [{'/relu_0': torch.tensor([value])} for value in (1., beta)]}
+        verified_indices = torch.tensor([0, 1])
+
+        with pytest.raises(NotImplementedError):
+            if inference == 'original':
+                biccos.original_cut_inference(histories, verified_indices)
+            else:
+                biccos.cut_inference(d, ret, verified_indices, heuristic=None)
+
+        assert biccos.tmp_cuts == [existing_cut]
+        torch.testing.assert_close(d['lower_bounds']['/relu_0'], lower)
+        torch.testing.assert_close(d['upper_bounds']['/relu_0'], upper)
+
+    @pytest.mark.parametrize('inference', ('original', 'strengthened'))
+    def test_zero_point_cuts_preserved_for_selected_domains(
+            self, biccos_factory, split_history_factory, inference):
+        """Zero-point cuts keep their coefficients; unselected histories are unused."""
+        biccos = biccos_factory(mode='with_relu')
+        biccos.tmp_cuts = []
+        histories = [
+            {'/relu_0': split_history_factory([2.], [1])},
+            {'/relu_0': split_history_factory([0., -0.], [1, -1])},
+        ]
+        ret = {'betas': [{}, {'/relu_0': torch.tensor([1., 1.])}]}
+        verified_indices = torch.tensor([1])
+
+        if inference == 'original':
+            biccos.original_cut_inference(histories, verified_indices)
+            cuts = biccos.tmp_cuts
+        else:
+            d = {
+                'history': histories,
+                'lower_bounds': {'/relu_0': torch.full((2, 2), -3.)},
+                'upper_bounds': {'/relu_0': torch.full((2, 2), 3.)},
+                'depths': [1, 2],
+                'betas': [None, None],
+            }
+            _, cuts = biccos.cut_inference(d, ret, verified_indices, heuristic=None)
+
+        assert cuts == [make_cut([[0, 0], [0, 1]], [1., -1.], bias=0.)]
+
+
 class TestOriginalCutInference:
     """Tests for BICCOS.original_cut_inference method."""
 
@@ -1002,10 +1010,9 @@ class TestOriginalCutInference:
         biccos.tmp_cuts = []
 
         d_hists = [{}]
-        ret_beta = [{}]
         v_idx = torch.tensor([0])
 
-        biccos.original_cut_inference(d_hists, ret_beta, v_idx)
+        biccos.original_cut_inference(d_hists, v_idx)
 
         # No cuts should be added with empty history
         assert len(biccos.tmp_cuts) == 0
@@ -1027,47 +1034,11 @@ class TestOriginalCutInference:
                 )
             }
         ]
-        # ret_beta needs to have positive values for the neurons to be included
-        ret_beta = [
-            {'/relu_0': torch.tensor([1.0, 1.0, 1.0])}  # Positive betas
-        ]
         v_idx = torch.tensor([0])
 
-        biccos.original_cut_inference(d_hists, ret_beta, v_idx)
-
-        # Should have inferred one cut
-        assert len(biccos.tmp_cuts) == 1
-        assert 'arelu_decision' in biccos.tmp_cuts[0]
-        assert 'arelu_coeffs' in biccos.tmp_cuts[0]
-
-    def test_original_cut_inference_zero_beta_excluded(self, biccos_factory):
-        """Test that neurons with zero beta are excluded."""
-        biccos = biccos_factory(mode='with_relu')
-        biccos.tmp_cuts = []
-
-        d_hists = [
-            {
-                '/relu_0': (
-                    torch.tensor([0, 1]),
-                    torch.tensor([1, -1]),
-                    torch.tensor([0.0, 0.0]),
-                    torch.tensor([0.5, 0.5]),
-                    torch.tensor([1, 2])
-                )
-            }
-        ]
-        # Only first neuron has positive beta
-        ret_beta = [
-            {'/relu_0': torch.tensor([1.0, 0.0])}  # Second beta is zero
-        ]
-        v_idx = torch.tensor([0])
-
-        biccos.original_cut_inference(d_hists, ret_beta, v_idx)
-
-        # The cut should only include the first neuron
-        if len(biccos.tmp_cuts) > 0:
-            # Check that decision list has only one element
-            assert len(biccos.tmp_cuts[0]['arelu_decision']) == 1
+        biccos.original_cut_inference(d_hists, v_idx)
+        assert biccos.tmp_cuts == [make_cut([[0, 0], [0, 1], [0, 2]],
+                                          [1., -1., 1.], bias=1.)]
 
 
 class TestCutInference:
@@ -1123,7 +1094,7 @@ class TestBICCOSEdgeCases:
         }
         rhs = torch.tensor([0.0])
 
-        biccos = BICCOS(ret, rhs, '/output')
+        biccos = BICCOS(ret, rhs, '/output', relu_input_names=())
 
         assert biccos.remaining_OR_spec_count == 1
 
@@ -1139,7 +1110,7 @@ class TestBICCOSEdgeCases:
         }
         rhs = torch.tensor([0.0])
 
-        biccos = BICCOS(ret, rhs, '/output')
+        biccos = BICCOS(ret, rhs, '/output', relu_input_names=())
 
         assert biccos.remaining_OR_spec_count == batch_size
 
@@ -1282,6 +1253,166 @@ class TestPickDComplex:
 class TestUpdateCut:
     """Tests for BICCOS.update_cut method."""
 
+    def test_cut_coefficients_follow_cutter_relu_order(self, test_config, mock_net_factory):
+        """An unrelated intermediate bound cannot shift the installed phase variable."""
+        from types import SimpleNamespace
+
+        from auto_LiRPA.operators import BoundRelu
+        from cuts.cutter import Cutter
+        from cuts.infered_cuts import BICCOS
+
+        net = mock_net_factory()
+        net.net.input_name = ['input']
+        net.net.output_name = ['/output']
+        net.net['/output'].name = '/output'
+        net.net.relus = []
+        for i in range(2):
+            relu = BoundRelu(inputs=[SimpleNamespace(name=f'/pre{i}')])
+            relu.name = f'/relu{i}'
+            relu.flattened_nodes = 1
+            net.net.relus.append(relu)
+        net.cutter = Cutter(net, device='cpu', fix_intermediate_bounds=True)
+        names = ('/tanh_input', '/pre0', '/pre1', '/output')
+        root = {
+            'lower_bounds': {name: -torch.ones(1, 1) for name in names},
+            'upper_bounds': {name: torch.ones(1, 1) for name in names},
+        }
+        biccos = BICCOS(root, torch.zeros(1), net.final_name,
+                        relu_input_names=[relu.inputs[0].name for relu in net.cutter.relus])
+        biccos.enable_constraint_strengthen = False
+        history = ([0], [1.], [0.], [0.], [1])
+        ret = {'lower_bounds': {'/output': torch.tensor([[0.5], [-0.5]])}}
+
+        with pytest.raises(NotImplementedError):
+            biccos.update_cut({'history': [{'/tanh_input': history}, {}]}, net, ret,
+                              enforce_usage=False, domain_visited=0, iter_idx=1)
+        assert net.cutter.cuts == []
+
+        biccos.update_cut({'history': [{'/pre0': history}, {}]}, net, ret,
+                          enforce_usage=False, domain_visited=0, iter_idx=1)
+        coeffs = net.net.cut_module.arelu_coeffs
+        torch.testing.assert_close(coeffs['/relu0'], torch.tensor([[-1.]]))
+        assert coeffs['/relu1'] is None
+        torch.testing.assert_close(net.net.cut_module.cut_bias, torch.zeros(1))
+
+    def test_multi_spec_inference_scores_and_selects_each_domain_once(
+            self, test_config, mock_net_factory):
+        """A refuted conjunction yields one proof domain, even if two atoms pass."""
+        from cuts.infered_cuts import BICCOS
+
+        root = {
+            'lower_bounds': {'/pre': -torch.ones(1, 2), '/output': torch.tensor([[-3., -3., 0.]])},
+            'upper_bounds': {'/pre': torch.ones(1, 2), '/output': torch.tensor([[2., 2., 0.]])},
+        }
+        rhs = torch.tensor([[-1., -1., torch.inf]])
+        biccos = BICCOS(root, rhs, '/output', relu_input_names=('/pre',), num_specs=2)
+        net = mock_net_factory()
+        histories = [
+            {'/pre': ([0, 1], [1., side], [0., 0.], [0.1, 0.], [1, 2])}
+            for side in (1., -1.)
+        ]
+        d = {
+            'history': histories,
+            'lower_bounds': {'/pre': torch.tensor([[0., 0.], [0., -1.]]),
+                             '/output': torch.tensor([[-3., -2.5, 0.], [-4., -2., 0.]])},
+            'upper_bounds': {'/pre': torch.tensor([[1., 1.], [1., 0.]]),
+                             '/output': torch.tensor([[2., 2., 0.], [2., 2., 0.]])},
+            'betas': [None, None],
+            'thresholds': rhs.expand(2, -1),
+        }
+        ret = {
+            'lower_bounds': {'/output': torch.tensor([[0.5, 1., 0.], [-1.5, -1., 0.]])},
+            'betas': [{'/pre': torch.tensor([0., 1.])} for _ in histories],
+        }
+
+        def reverify(revised, **kwargs):
+            assert len(revised['history']) == 1
+            torch.testing.assert_close(revised['history'][0]['/pre'][0], torch.tensor([1]))
+            return {'lower_bounds': {'/output': torch.tensor([[-1.25, -0.5, 0.]])}}
+
+        net.biccos_verification.side_effect = reverify
+        biccos.update_cut(d, net, ret, enforce_usage=False, domain_visited=0,
+                          heuristic='neuron_influence_score', iter_idx=1)
+
+        torch.testing.assert_close(histories[0]['/pre'][3], torch.tensor([0.1, 3.500001]))
+        torch.testing.assert_close(histories[1]['/pre'][3], torch.tensor([0.1, 1.000001]))
+        assert net.cutter.cuts == [make_cut([[0, 1]], [1.], bias=0.)]
+
+    @pytest.mark.parametrize('dtype', (torch.float32, torch.float64))
+    @pytest.mark.parametrize('sanity_check', (None, 'Full'))
+    # Expected clauses are (coefficients, bias) for binary phases (a0, a1, a2).
+    @pytest.mark.parametrize('rhs_value,output_shift,rhs_shape,clause', (
+        pytest.param(4., 0., (), None, id='positive-rhs-none-proved'),
+        pytest.param(0., 0., (1,), ((1, 1, -1), 1), id='zero-rhs-original-clause'),
+        pytest.param(4., 4., (1, 1), ((1, 1, -1), 1), id='translated-original-clause'),
+        pytest.param(-0.75, 0., (2, 1), ((0, 1, -1), 0), id='negative-rhs-shorter-clause'),
+    ))
+    def test_installed_cuts_certify_the_shared_query(
+            self, test_config, mock_net_factory, dtype, sanity_check,
+            rhs_value, output_shift, rhs_shape, clause):
+        """Query thresholds govern both original and shortened proof clauses."""
+        from cuts.infered_cuts import BICCOS
+
+        # y=shift+1/2+z0+ReLU(z0)+ReLU(z1)-ReLU(z2), z in [-1,1]^3.
+        # Under z1>=0, z2<=0, the z0 children have minima shift+(-1/2,1/2).
+        test_config['debug']['sanity_check'] = sanity_check
+        root = {
+            'lower_bounds': {'/pre': -torch.ones(1, 3, dtype=dtype),
+                             '/output': torch.tensor([[output_shift - 1.5]], dtype=dtype)},
+            'upper_bounds': {'/pre': torch.ones(1, 3, dtype=dtype),
+                             '/output': torch.tensor([[output_shift + 3.5]], dtype=dtype)},
+            'lA': {'/pre': torch.zeros(1, 1, 3, dtype=dtype)},
+        }
+        biccos = BICCOS(root, torch.full(rhs_shape, rhs_value, dtype=dtype), '/output',
+                        relu_input_names=('/pre',))
+        # A loose first-child certificate leaves room for a stronger recheck.
+        scores = output_shift + torch.tensor([[-1.5], [0.5]], dtype=dtype)
+        histories = [
+            {'/pre': (torch.arange(3), torch.tensor([side, 1., -1.], dtype=dtype),
+                      torch.zeros(3, dtype=dtype), torch.zeros(3, dtype=dtype),
+                      torch.arange(1, 4))} for side in (-1., 1.)]
+        d = {
+            'history': histories, 'depths': [3, 3], 'betas': [None, None],
+            'lower_bounds': {'/pre': torch.tensor([[-1, 0, -1], [0, 0, -1]], dtype=dtype),
+                             '/output': scores.clone()},
+            'upper_bounds': {'/pre': torch.tensor([[0, 1, 0], [1, 1, 0]], dtype=dtype),
+                             '/output': torch.full((2, 1), output_shift + 3.5, dtype=dtype)},
+            'thresholds': torch.full((2, 1), rhs_value, dtype=dtype),
+        }
+        ret = {'lower_bounds': {'/output': scores},
+               'betas': [{'/pre': torch.tensor([0., 1., 1.], dtype=dtype)} for _ in range(2)]}
+        net = mock_net_factory()
+
+        def reverify(revised, **kwargs):
+            # Removing the z0 phase gives minimum shift-1/2 at z0=-1, z1=0.
+            return {'lower_bounds': {'/output': torch.full(
+                (len(revised['history']), 1), output_shift - 0.5, dtype=dtype)}}
+
+        net.biccos_verification.side_effect = reverify
+        biccos.update_cut(d, net, ret, enforce_usage=True, domain_visited=0,
+                          heuristic=None, iter_idx=1)
+        cuts = biccos.biccos_cuts
+
+        def allows(phases):
+            return all(sum(coefficient * phases[neuron]
+                           for (_, neuron), coefficient in zip(
+                               cut['arelu_decision'], cut['arelu_coeffs']))
+                       <= cut['bias'] for cut in cuts)
+
+        # Compare Boolean clauses so equivalent merged forms have equal meaning.
+        for phases in product((0, 1), repeat=3):
+            expected = clause is None or sum(
+                coefficient * phase for coefficient, phase in zip(clause[0], phases)
+            ) <= clause[1]
+            assert allows(phases) == expected
+        points = torch.tensor([[-1., 0.25, -0.5], [0.5, 0.25, -0.5],
+                               [-1., -0.25, 1.]], dtype=dtype)
+        values = output_shift + 0.5 + points[:, 0] + points[:, 0].relu() + points[:, 1].relu() - points[:, 2].relu()
+        feasible = values <= rhs_value
+        assert feasible.any()
+        for phases in (points[feasible] > 0).tolist():
+            assert allows(phases)
+
     def _create_mock_net(self):
         """Create a mock network object."""
         mock_net = MagicMock()
@@ -1297,6 +1428,28 @@ class TestUpdateCut:
             'betas': [None]
         })
         return mock_net
+
+    @pytest.mark.parametrize('strengthening', (False, True))
+    def test_thresholded_history_rejected_before_installing_cuts(
+            self, biccos_factory, split_history_factory, strengthening):
+        """Both inference policies fail before reverification or cut installation."""
+        biccos = biccos_factory(mode='with_relu')
+        biccos.enable_constraint_strengthen = strengthening
+        mock_net = self._create_mock_net()
+        d = {'history': [{'/relu_0': split_history_factory([2.], [1])}, {}]}
+        ret = {
+            'lower_bounds': {'/output': torch.tensor([[0.5], [-0.5]])},
+            'betas': [{'/relu_0': torch.tensor([1.])}, {}],
+        }
+
+        with pytest.raises(NotImplementedError):
+            biccos.update_cut(d, mock_net, ret, enforce_usage=True,
+                             domain_visited=0, iter_idx=1, heuristic=None)
+
+        assert biccos.biccos_cuts == []
+        assert mock_net.cutter.cuts is None
+        mock_net.biccos_verification.assert_not_called()
+        mock_net.cutter.construct_cut_module.assert_not_called()
 
     @patch('cuts.infered_cuts.cut_analysis')
     @patch('cuts.infered_cuts.fetch_cut_from_cplex')
@@ -1357,12 +1510,13 @@ class TestUpdateCut:
         biccos = biccos_factory(mode='with_relu')
         mock_net = self._create_mock_net()
 
+        lower_bounds = {'/output': torch.tensor([[1., -1.], [-1., 2.]])}
         d = {
             'history': [],
-            'lower_bounds': {'/output': torch.tensor([1.0, 2.0])},  # All positive
+            'lower_bounds': lower_bounds,
         }
         ret = {
-            'lower_bounds': {'/output': torch.tensor([1.0, 2.0])},
+            'lower_bounds': lower_bounds,
             'betas': []
         }
 
@@ -1504,8 +1658,199 @@ class TestUpdateCut:
         arguments.Config['bab']['cut']['cplex_cuts'] = False
 
 
+@pytest.fixture
+def installed_phase_cut(test_config):
+    """Build y = ReLU(x) on [-1, 1] and infer a cut from its inactive phase."""
+    from auto_LiRPA import BoundedTensor, PerturbationLpNorm
+    from auto_LiRPA.utils import stop_criterion_batch_any
+    from beta_CROWN_solver import LiRPANet
+    from cuts.infered_cuts import BICCOS
+    from utils import get_unstable_neurons
+
+    test_config['general']['device'] = 'cpu'
+    test_config['solver']['alpha-crown']['iteration'] = 2
+    test_config['solver']['skip_with_refined_bound'] = False
+    test_config['bab']['cut']['bab_iteration'] = 2
+    test_config['bab']['cut']['biccos']['constraint_strengthening'] = False
+
+    def build(c, rhs, num_specs):
+        model = torch.nn.Sequential(torch.nn.Linear(1, 1, bias=False), torch.nn.ReLU())
+        with torch.no_grad():
+            model[0].weight.fill_(1.)
+        net = LiRPANet(model, (1, 1), device='cpu')
+        x = BoundedTensor(torch.zeros(1, 1), PerturbationLpNorm(
+            norm=torch.inf, x_L=-torch.ones(1, 1), x_U=torch.ones(1, 1)))
+        _, reference = net.build(
+            x, c, rhs, stop_criterion_batch_any, bounding_method='alpha-crown',
+            full_alpha_info=True)
+        get_unstable_neurons(reference['mask'], net)
+        pre_relu = net.net.relus[0].inputs[0].name
+        net.biccos = BICCOS(reference, rhs, net.final_name,
+                            relu_input_names=(pre_relu,), num_specs=num_specs)
+        # The inactive phase gives exactly zero for every specification row,
+        # so it cannot satisfy -y <= -1/4.
+        history = {pre_relu: (torch.tensor([0]), torch.tensor([-1.]),
+                              torch.tensor([0.]), torch.tensor([0.]), torch.tensor([1]))}
+        net.biccos.update_cut(
+            {'history': [history]}, net,
+            {'lower_bounds': {net.final_name: torch.zeros_like(rhs)}},
+            enforce_usage=True, domain_visited=0, heuristic=None, iter_idx=1)
+        return net, x, reference
+
+    return build
+
+
+@pytest.mark.parametrize('second_coeff,second_rhs,num_specs', [
+    pytest.param(-2., -0.25, 2, id='two-active-rows'),
+    pytest.param(0., torch.inf, 1, id='one-active-row-with-padding'),
+])
+def test_reverify_with_installed_cut_preserves_spec_rows(
+        installed_phase_cut, second_coeff, second_rhs, num_specs):
+    """GCP-CROWN returns one lower bound for each row, including padding."""
+    from auto_LiRPA.utils import stop_criterion_batch_any, multi_spec_keep_func_all
+
+    c = torch.tensor([[[-1.], [second_coeff]]])
+    rhs = torch.tensor([[-0.25, second_rhs]])
+    net, _, reference = installed_phase_cut(c, rhs, num_specs)
+    d = {
+        'lower_bounds': {**reference['lower_bounds'],
+                         net.final_name: torch.full_like(rhs, -torch.inf)},
+        'upper_bounds': reference['upper_bounds'],
+        'history': [reference['history']],
+        'betas': [None],
+        'alphas': {k: state['alpha'] for k, state in reference['alphas'].items()},
+        'thresholds': rhs,
+        'cs': c,
+    }
+    ret = net.biccos_verification(
+        d, stop_criterion_func=stop_criterion_batch_any(rhs),
+        multi_spec_keep_func=multi_spec_keep_func_all)
+    # x = 1 attains all these lower bounds in the region kept by the cut.
+    torch.testing.assert_close(ret['lower_bounds'][net.final_name],
+                               torch.tensor([[-1., second_coeff]]))
+
+
+def test_next_biccos_query_recomputes_root_with_fresh_cuts(installed_phase_cut):
+    """A cut from the first query cannot enter the next query's root pass."""
+    from activation_split.bab_bootstrap import general_bab
+
+    c = torch.tensor([[[-1.], [-2.]]])
+    net, x, reference = installed_phase_cut(c, torch.full((1, 2), -0.25), 2)
+    # The next query forces an actual root pass. The tightest margin of its
+    # two clauses is 1, attained by -2 * ReLU(x) at x = 1.
+    lb, visited, status = general_bab(
+        net, x, c, torch.full((1, 2), -3.), reference_dict=reference, num_specs=2)
+    assert lb == pytest.approx(1.)
+    assert visited == 0
+    assert status == 'safe'
+    assert net.cutter.cut_module is None
+
+
 class TestConstraintStrengthening:
     """Tests for BICCOS.constraint_strengthening method."""
+
+    @pytest.mark.parametrize('dtype', [torch.float32, torch.float64])
+    @pytest.mark.parametrize('linear_term', [0, 1], ids=['zero-betas', 'mixed-betas'])
+    @pytest.mark.parametrize('fix_intermediate', [None, True, False],
+                             ids=['original-only', 'fixed-bounds', 'reference-bounds'])
+    def test_installed_phase_cuts_preserve_feasible_points(
+            self, test_config, split_history_factory, mock_net_factory,
+            dtype, linear_term, fix_intermediate):
+        """Original clauses and independently checked shortening preserve the query."""
+        from auto_LiRPA import BoundedTensor
+        from auto_LiRPA.perturbations import PerturbationLpNorm
+        from beta_CROWN_solver import LiRPANet
+        from cuts.infered_cuts import BICCOS, biccos_verification
+
+        # h=ReLU(z0)-1/2; y=1/4-ReLU(h)+t*z1+ReLU(z1)+ReLU(z2).
+        # Under z0<=0, the two z1 phases have these valid lower certificates.
+        scores = torch.tensor([[0.25 - linear_term], [0.25]], dtype=dtype)
+        root = {
+            'lower_bounds': {'/pre': -torch.ones(1, 3, dtype=dtype),
+                             '/h': torch.tensor([[-0.5]], dtype=dtype),
+                             '/output': torch.tensor([[-1.25]], dtype=dtype)},
+            'upper_bounds': {'/pre': torch.ones(1, 3, dtype=dtype),
+                             '/h': torch.tensor([[0.5]], dtype=dtype),
+                             '/output': torch.tensor([[3.25]], dtype=dtype)},
+            'lA': {'/pre': torch.zeros(1, 1, 3, dtype=dtype)},
+        }
+        test_config['bab']['cut']['biccos']['constraint_strengthening'] = (
+            fix_intermediate is not None)
+        biccos = BICCOS(root, torch.zeros(1, dtype=dtype), '/output',
+                        relu_input_names=('/pre',))
+        d = {
+            'history': [{'/pre': split_history_factory([0., 0.], [-1, side])}
+                        for side in (-1, 1)],
+            'lower_bounds': {'/pre': torch.tensor([[-1, -1, -1], [-1, 0, -1]], dtype=dtype),
+                             '/h': torch.full((2, 1), -0.5, dtype=dtype),
+                             '/output': scores.clone()},
+            'upper_bounds': {'/pre': torch.tensor([[0, 0, 1], [0, 1, 1]], dtype=dtype),
+                             '/h': torch.full((2, 1), -0.5, dtype=dtype),
+                             '/output': torch.full((2, 1), 3.25, dtype=dtype)},
+            'betas': [{'/pre': torch.tensor([0., 2. * linear_term], dtype=dtype)}
+                      for _ in range(2)],
+            'depths': [2, 2], 'alphas': {},
+            'thresholds': torch.zeros(2, 1, dtype=dtype),
+            'cs': torch.ones(2, 1, 1, dtype=dtype),
+        }
+        ret = {'lower_bounds': {'/output': scores},
+               'betas': [{'/pre': torch.tensor([0., 2. * linear_term], dtype=dtype)}
+                         for _ in range(2)]}
+        before = copy.deepcopy((d['lower_bounds'], d['upper_bounds']))
+        point = torch.tensor([[1., 1 / 16, -0.5]], dtype=dtype)
+        h = point[:, :1].relu() - 0.5
+        reachable = 0.25 - h.relu() + linear_term * point[:, 1:2] + point[:, 1:].relu().sum(1, keepdim=True)
+        assert (reachable < 0).all()
+
+        net = mock_net_factory()
+        net.device = 'cpu'
+        net.x = BoundedTensor(torch.zeros(1, 3, dtype=dtype), PerturbationLpNorm(
+            x_L=-torch.ones(1, 3, dtype=dtype), x_U=torch.ones(1, 3, dtype=dtype)))
+        net.c = torch.ones(1, 1, 1, dtype=dtype)
+        net.alpha_start_nodes = ['/h']
+        net.needed_A_dict = {}
+        net._expand_tensors = partial(LiRPANet._expand_tensors, net)
+        net.net.get_enabled_alpha_activations.return_value = []
+
+        def bound_revised(**kwargs):
+            bounds = kwargs['interm_bounds'] | kwargs['reference_bounds']
+            # Removing z0<=0 makes h=1/2 reachable in either bounds route.
+            assert (bounds['/h'][0] <= h).all() and (h <= bounds['/h'][1]).all()
+            assert (bounds['/pre'][0] <= point).all() and (point <= bounds['/pre'][1]).all()
+            batch = kwargs['x'][0].shape[0]
+            # The relaxed minimum is -1/4 at z0=1, z1=0, z2<=0.
+            return torch.full((batch, 1), -0.25, dtype=dtype), None
+
+        def reverify(revised, **kwargs):
+            for history, beta in zip(revised['history'], revised['betas']):
+                torch.testing.assert_close(beta['/pre'], torch.zeros_like(history['/pre'][2]))
+                assert beta['/pre'].dtype == dtype
+            result = biccos_verification(
+                net, revised, beta=False, fix_interm_bounds=fix_intermediate, **kwargs)
+            # The recomputed final bound covers the reachable output.
+            assert (result['lower_bounds']['/output'] <= reachable).all()
+            return result
+
+        net.net.compute_bounds.side_effect = bound_revised
+        net.biccos_verification.side_effect = reverify
+        for iteration in (0, 1):
+            biccos.update_cut(d, net, ret, enforce_usage=True, domain_visited=0,
+                              heuristic=None, iter_idx=iteration)
+            cuts = net.cutter.cuts
+            for cut in cuts:
+                assert cut['c'] == -1
+                assert all(layer == 0 and neuron in (0, 1)
+                           for layer, neuron in cut['arelu_decision'])
+            # The joint truth table is a1<=a0 for t=1 and a0>=1 for t=0.
+            for a0, a1 in ((0, 0), (0, 1), (1, 0), (1, 1)):
+                allowed = all(sum(coefficient * (a0, a1)[neuron]
+                                  for (_, neuron), coefficient in zip(
+                                      cut['arelu_decision'], cut['arelu_coeffs']))
+                              <= cut['bias'] for cut in cuts)
+                assert allowed == (a1 <= a0 if linear_term else bool(a0))
+            for endpoint, original in zip(('lower_bounds', 'upper_bounds'), before):
+                for name, values in original.items():
+                    torch.testing.assert_close(d[endpoint][name], values)
 
     def test_constraint_strengthening_disabled(self, biccos_factory):
         """Test constraint_strengthening when disabled."""
@@ -1640,11 +1985,10 @@ class TestCutInferenceWithHeuristics:
         assert len(cuts[0]['arelu_decision']) == 0
 
     def test_cut_inference_updates_bounds(self, biccos_factory):
-        """Test that cut_inference updates bounds correctly when dropping neurons."""
+        """Retained phases apply to root bounds across every coordinate."""
         biccos = biccos_factory(mode='with_relu')
 
-        # Create explicit bounds
-        lb_init = torch.tensor([[1.0, 2.0, 3.0]])
+        lb_init = torch.tensor([[-2.0, -3.0, -4.0]])
         ub_init = torch.tensor([[4.0, 5.0, 6.0]])
 
         d = {
@@ -1659,10 +2003,10 @@ class TestCutInferenceWithHeuristics:
                     )
                 }
             ],
-            'depths': [1],
+            'depths': [2],
             'lower_bounds': {'/relu_0': torch.tensor([[0.0, 0.0, 0.0]])},
             'upper_bounds': {'/relu_0': torch.tensor([[1.0, 1.0, 1.0]])},
-            'lAs': {'/relu_0': torch.randn(1, 1, 3)},
+            'lAs': {'/relu_0': torch.zeros(1, 1, 3)},
             'betas': [None],
         }
         ret = {
@@ -1671,20 +2015,17 @@ class TestCutInferenceWithHeuristics:
         v_idx = torch.tensor([0])
 
         # Store initial bounds
-        biccos.lb_init[biccos.key_mapping['/relu_0']] = lb_init
-        biccos.ub_init[biccos.key_mapping['/relu_0']] = ub_init
+        biccos.lb_init['/relu_0'] = lb_init
+        biccos.ub_init['/relu_0'] = ub_init
 
         d_revise, cuts = biccos.cut_inference(d, ret, v_idx, heuristic=None)
 
-        # Second neuron (index 1) should have bounds restored
-        # Because it had zero beta and None heuristic returns False
-        # Verify the cut only includes the first neuron (positive beta)
-        assert len(cuts) == 1
-        cut = cuts[0]
-        # Only one neuron should be in the cut (the one with positive beta)
-        assert len(cut['arelu_decision']) == 1
-        # The decision should be for neuron index 0 (first neuron)
-        assert cut['arelu_decision'][0][1] == 0
+        assert cuts == [make_cut([[0, 0]], [1.], bias=0.)]
+        torch.testing.assert_close(d_revise['lower_bounds']['/relu_0'],
+                                   torch.tensor([[0., -3., -4.]]))
+        torch.testing.assert_close(d_revise['upper_bounds']['/relu_0'], ub_init)
+        torch.testing.assert_close(d['lower_bounds']['/relu_0'], torch.zeros(1, 3))
+        torch.testing.assert_close(d['upper_bounds']['/relu_0'], torch.ones(1, 3))
 
 
 class TestCutInferenceDepths:

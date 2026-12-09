@@ -24,7 +24,7 @@ from cuts.cut_utils import fetch_cut_from_cplex, cut_analysis
 import arguments
 from typing import TYPE_CHECKING, Optional
 from cuts.cplex_cut_recorder import CplexCutRecorder
-from state import AlphaValueData, BetaFullData, NumsEffectiveBetasPerDomain
+from state import AlphaValueData, BetaFullData, NumsEffectiveBetasPerDomain, WorkingIntermBoundsInfo
 
 if TYPE_CHECKING:
     from beta_CROWN_solver import LiRPANet
@@ -32,6 +32,9 @@ if TYPE_CHECKING:
 class BICCOS:
     '''
     Branch-and-bound Inferred Cuts with Constraint Strengthening (BICCOS).
+
+    Inferred cuts use ReLU phase variables with zero split points and one
+    shared query threshold.
 
     How to use:
 
@@ -44,12 +47,26 @@ class BICCOS:
             biccos:
                 enabled: True
     '''
-    def __init__(self, ret, rhs, final_name):
-        '''
-        Initialize the BICCOS.
-        ret: the return value of the beta crown solver, we only use this ret to get the 
-            initial intermediate bounds and ceofficients (lA), and the mapping of the keys.
-        '''
+    def __init__(self, ret, rhs, final_name, *, relu_input_names, num_specs=None):
+        """Initialize phase-cut inference from root bounds and a shared RHS.
+
+        Args:
+            ret: Initial intermediate and final bounds.
+            rhs: Query thresholds containing one shared value in the active columns.
+            final_name: Node whose lower bounds certify query infeasibility.
+            relu_input_names: ReLU input names in the cutter's layer order.
+            num_specs: Active columns per domain in a padded RHS matrix, or None
+                when all columns are active.
+        """
+        active_rhs = rhs if num_specs is None else rhs[..., :num_specs]
+        threshold = active_rhs.reshape(-1)[0]
+        if not (active_rhs == threshold).all():
+            raise NotImplementedError(
+                'BICCOS cut inference requires one shared query threshold; '
+                'disable BICCOS for nonuniform right-hand sides.')
+        self.decision_thresh = threshold.item()
+        # This count applies to root, branched, and reverified bounds alike.
+        self.num_specs = num_specs
         self.biccos_cuts = []
         self.cumulative_time = 0
 
@@ -74,17 +91,16 @@ class BICCOS:
         print('BICCOS cut inference is enabled. Initial parameters are set.')
         if self.lb_ub_sanity_check:
             print(' Warning: lb_ub_sanity_check is enabled, set the minimal batch size ratio be 0')
-            self.decision_thresh = rhs.item()
         else:
             print('Set the minimal batch size ratio be 0 (default)')
-            self.decision_thresh = 0
 
-        # let the lb, ub and lA corresponding to the same key
-        self.key_mapping = {key: index for index, key in enumerate(ret['lower_bounds'].keys())}
-        self.key_mapping_lb = {index: key for index, key in enumerate(ret['lower_bounds'].keys())}
-        self.key_mapping_lA = {index: key for index, key in enumerate(ret['lA'].keys())}
-        self.lb_init = {self.key_mapping[key]: value for key, value in ret['lower_bounds'].items()}
-        self.ub_init = {self.key_mapping[key]: value for key, value in ret['upper_bounds'].items()}
+        # Cut layer indices address Cutter.relus. Histories use pre-activation names.
+        self.relu_indices = {name: index for index, name in enumerate(relu_input_names)}
+        # Owned [1, ...] bounds enclose all initial rows and support phase removal.
+        self.lb_init = {key: value.detach().amin(dim=0, keepdim=True)
+                        for key, value in ret['lower_bounds'].items()}
+        self.ub_init = {key: value.detach().amax(dim=0, keepdim=True)
+                        for key, value in ret['upper_bounds'].items()}
 
     def update_cut(self,
         d,
@@ -132,7 +148,7 @@ class BICCOS:
 
         # extract the lower bound and the verified index
         lbs_final = ret['lower_bounds'][self.final_name]
-        v_idx = torch.where(lbs_final > self.decision_thresh)[0]
+        v_idx = (self._domain_lower_bound(lbs_final) > self.decision_thresh).nonzero(as_tuple=True)[0]
         print("max lb", lbs_final.max(), "min lb", lbs_final.min())
         print(f'Number of Verified Splits: {len(v_idx)} of {len(lbs_final)}')
 
@@ -160,7 +176,7 @@ class BICCOS:
                     raise ValueError(
                         f'Unknown BICCOS dropping heuristic: {heuristic}')
 
-                if self.inference_condition(lbs_final) or (enforce_usage and (lbs_final > self.decision_thresh).any()):
+                if len(v_idx) and (enforce_usage or len(v_idx) < len(lbs_final)):
                     inference_time = time.time() # record the preprocessing time
                     self.tmp_cuts = []
                     # Here we always use the constraint strengthening to strengthen the cuts.
@@ -372,8 +388,14 @@ class BICCOS:
                 return False
         return True
 
-    def inference_condition(self, lbs_final):
-        return not (lbs_final > self.decision_thresh).all() and (lbs_final > self.decision_thresh).any()
+    def _domain_lower_bound(self, lower_bounds):
+        """Return the maximum active lower bound for each domain.
+
+        Any lower bound above the shared threshold refutes the conjunction.
+        """
+        if lower_bounds.ndim > 1:
+            lower_bounds = lower_bounds[..., :self.num_specs].amax(dim=-1)
+        return lower_bounds
 
     def pick_d(self, v_idx, d):
         '''
@@ -435,7 +457,7 @@ class BICCOS:
         update:
             self.tmp_cuts: a list of dictionaries contains the inferred cuts
         '''
-        self.original_cut_inference(d['history'], ret['betas'], v_idx)
+        self.original_cut_inference(d['history'], v_idx)
         if self.enable_constraint_strengthen:
             # infer the cut based on the influence score, retrieve the verified domains and cuts
             d_revise, tmp_cuts = self.cut_inference(d, ret, v_idx, heuristic)
@@ -445,18 +467,41 @@ class BICCOS:
                                         multi_spec_keep_func=multi_spec_keep_func_all)
             # extract the still verified index
             lbs_new = ret_revise['lower_bounds'][self.final_name]
-            v_idx_new = torch.where(lbs_new > self.decision_thresh)[0]
+            v_idx_new = (self._domain_lower_bound(lbs_new) > self.decision_thresh).nonzero(as_tuple=True)[0]
             # add the verified cuts
             for i in v_idx_new:
                 self.tmp_cuts.append(tmp_cuts[i])
 
-    def original_cut_inference(self, d_hists, ret_beta, v_idx):
-        '''
-        Infer the original cuts based on the verified cases.
-        Only used for the first iteration or the enforced usage.
-        update:
-            self.tmp_cuts: a list of dictionaries
-        '''
+    def check_phase_histories(self, histories):
+        """Require each split to refer to a zero-threshold ReLU phase."""
+        for history in histories:
+            for name, (indices, _, split_points, _, _) in history.items():
+                if len(indices) == 0:
+                    continue
+                if name not in self.relu_indices:
+                    raise NotImplementedError(
+                        f'BICCOS cut inference requires ReLU phases; no cut variable '
+                        f'for split node {name!r}.')
+                if isinstance(split_points, torch.Tensor):
+                    nonzero = (split_points != 0).any()
+                else:
+                    nonzero = any(point != 0 for point in split_points)
+                # A ReLU phase variable records the sign of its input. A
+                # thresholded split requires a different binary indicator.
+                if nonzero:
+                    raise NotImplementedError(
+                        'BICCOS cut inference requires zero split points; '
+                        f'unsupported split points in history for {name!r}. '
+                        'Disable BICCOS when using nonzero split points.')
+
+    def original_cut_inference(self, d_hists, v_idx):
+        """Append phase cuts excluding complete verified histories.
+
+        Args:
+            d_hists: Zero-point ReLU histories for the domain batch.
+            v_idx: Indices whose complete domains have been certified.
+        """
+        self.check_phase_histories(d_hists[i] for i in v_idx)
         for j in range(len(v_idx)):
             relu_activation_decision = []
             relu_activation_coeffs = []
@@ -466,12 +511,14 @@ class BICCOS:
             for key, (relu_idx, relu_status, _, _, _) in d_hists[v_idx[j]].items():
                 # the relu_status is the split status of the neurons
                 # 1 for >= 0 and -1 for <= 0
-                key_int = self.key_mapping[key]
+                if len(relu_idx) == 0:
+                    continue
+                key_int = self.relu_indices[key]
+                # Conditional intermediate bounds can depend on every phase.
                 for i in range(len(relu_idx)):
-                    if ret_beta[v_idx[j]][key][i] > 0:
-                        relu_activation_decision.append([key_int, relu_idx[i].item()])
-                        relu_activation_coeffs.append(relu_status[i].item())
-                        bias += relu_status[i].clamp(min=0).item()
+                    relu_activation_decision.append([key_int, relu_idx[i].item()])
+                    relu_activation_coeffs.append(relu_status[i].item())
+                    bias += relu_status[i].clamp(min=0).item()
             if len(relu_activation_coeffs) > 0:
                 merged = [(d, c) for d, c in zip(relu_activation_decision, relu_activation_coeffs)]
                 merged.sort()
@@ -481,24 +528,24 @@ class BICCOS:
                 self.tmp_cuts.append(original_cut)
 
     def cut_inference(self, d, ret, v_idx, heuristic):
-        '''
-        Infer the cuts based on the verified cases.
+        """Propose shorter phase clauses and prepare their verification domains.
 
-        d, ret: the dictionary contains the verified cases and the return value of the beta crown solver.
-        v_idx: the verified index.
-        heuristic: the heuristic to decide which neuron to drop.
+        Args:
+            d: Domain histories, conditional bounds and optimization state.
+            ret: Returned beta values used to select retained phases.
+            v_idx: Indices of certified domains.
+            heuristic: Optional influence-score or random phase selection.
 
-        Here we use heuristic to decide which neuron to drop.
-        If the neuron is dropped, the corresponding bounds will be recovered, the histories and betas will be removed.
-        Else, the neuron will be added to the cut.
-
-        return:
-            d: a dictionary contains the verified domains information 
-            cuts: a list of dictionaries
-        '''
+        Returns:
+            A selected packet with bounds valid under its retained histories,
+            and candidate clauses requiring independent reverification.
+        """
+        self.check_phase_histories(d['history'][i] for i in v_idx)
         # deepcopy a new d only contains the verified cases
         d_revise = self.pick_d(v_idx, d)
         tmp_cuts = []
+        # Dropping any phase invalidates conditional bounds across the packet.
+        weakened = False
 
         for j in range(len(v_idx)):
             relu_activation_decision = []
@@ -512,7 +559,9 @@ class BICCOS:
                 d['history'][v_idx[j]][key] = convert_history_from_list(d['history'][v_idx[j]][key])
             # inference procedure
             for key, (relu_idx, relu_status, relu_bias, relu_score, depths) in d['history'][v_idx[j]].items():
-                key_int = self.key_mapping[key]
+                if len(relu_idx) == 0:
+                    continue
+                key_int = self.relu_indices[key]
                 hist_index = []
                 hist_split = []
                 hist_bias = []
@@ -545,16 +594,36 @@ class BICCOS:
                         if depths is not None and len(relu_status) == len(depths):
                             hist_depths.append(depths[i].item())
                     else:
-                        # drop the neuron, recover the bounds. The coresponding histories and betas removed.
-                        d_revise['lower_bounds'][key][j].flatten()[relu_idx[i]] = self.lb_init[key_int][0].flatten()[relu_idx[i]]
-                        d_revise['upper_bounds'][key][j].flatten()[relu_idx[i]] = self.ub_init[key_int][0].flatten()[relu_idx[i]]
-                # we also recover the history and re-initialize the betas in 'd'
-                d_revise['history'][j][key] = (torch.tensor(hist_index), torch.tensor(hist_split), torch.tensor(hist_bias), torch.tensor(hist_score), torch.tensor(hist_depths))
+                        weakened = True
+                # Validated phase points are zero and use their node's bound dtype.
+                d_revise['history'][j][key] = (
+                    torch.tensor(hist_index, dtype=torch.long, device='cpu'),
+                    torch.tensor(hist_split, dtype=relu_status.dtype, device='cpu'),
+                    torch.tensor(hist_bias, dtype=self.lb_init[key].dtype, device='cpu'),
+                    torch.tensor(hist_score, dtype=relu_score.dtype, device='cpu'),
+                    torch.tensor(hist_depths, dtype=torch.long, device='cpu'))
                 # in the first bab round there may not be beta exist
                 if d_revise['betas'][j] is not None:
-                    d_revise['betas'][j][key] = torch.zeros_like(torch.tensor(hist_split))
+                    d_revise['betas'][j][key] = torch.zeros_like(d_revise['history'][j][key][2])
             tmp_cut = self.generate_cut(relu_activation_decision=relu_activation_decision, relu_activation_coeffs=relu_activation_coeffs, b=bias-1, c=-1)
             tmp_cuts.append(tmp_cut)
+        if weakened:
+            batch = len(v_idx)
+            lower = {
+                name: self.lb_init[name].to(value.device).expand(batch, *value.shape[1:])
+                for name, value in d_revise['lower_bounds'].items() if name != self.final_name}
+            upper = {
+                name: self.ub_init[name].to(value.device).expand(batch, *value.shape[1:])
+                for name, value in d_revise['upper_bounds'].items() if name != self.final_name}
+            rebuilt = WorkingIntermBoundsInfo.from_histories(
+                d_revise['history'], lower, upper, device=next(iter(lower.values())).device)
+            d_revise['lower_bounds'].update(rebuilt.to_lower_bounds_dict())
+            d_revise['upper_bounds'].update(rebuilt.to_upper_bounds_dict())
+            # Final certificates are recomputed for the revised histories.
+            for endpoints, fill in ((d_revise['lower_bounds'], -torch.inf),
+                                    (d_revise['upper_bounds'], torch.inf)):
+                if self.final_name in endpoints:
+                    endpoints[self.final_name].fill_(fill)
         return d_revise, tmp_cuts
 
     def random_drop(self):
@@ -588,18 +657,16 @@ class BICCOS:
         update:
             d_hist: the history of the neurons
         '''
-        lbs_score = lbs_final - d_lbs_final
+        lbs_score = (self._domain_lower_bound(lbs_final)
+                     - self._domain_lower_bound(d_lbs_final)).cpu()
 
         for j in range(len(d_lbs_final)):
             for key, (relu_idx, relu_status, relu_bias, relu_score, depths) in d_hist[j].items():
-                if isinstance(relu_score, torch.Tensor):
-                    hist_score = relu_score.clone()
-                else:
-                    hist_score = torch.tensor(relu_score).clone()
+                hist_score = torch.as_tensor(relu_score).clone()
                 # The newly added neuron's score is initialized to 0 and then assigned a value
                 # with the newly calculated score (new - old) and given a bonus based on whether
                 # it is verified or not
-                hist_score[relu_score == 0] = lbs_score[j] + 1e-6
+                hist_score[hist_score == 0] = lbs_score[j].to(hist_score) + 1e-6
                 d_hist[j][key] = (relu_idx, relu_status, relu_bias, hist_score.flatten(), depths)
 
     def save_biccos_cuts(self, cuts, file_path='../../log/biccos_cuts'):
@@ -652,6 +719,8 @@ def biccos_verification(self: 'LiRPANet', d, beta=True,
     enable_opt_interm_bounds = beta_args['enable_opt_interm_bounds']
     batch = d['upper_bounds'][self.final_name].shape[0]
     decision_thresh = d.get('thresholds', None)
+    ret = self._expand_tensors(d, batch)
+    interm_bounds, lb_last, _, c, new_x, _, _ = ret
 
     if beta:
         if self.net.cut_used:
@@ -669,12 +738,10 @@ def biccos_verification(self: 'LiRPANet', d, beta=True,
 
         if self.net.cut_used:
             iteration = self.set_cut_params(
-                    batch, batch, d.get('split_history', None))
+                    batch, batch, d.get('split_history'), num_specs=c.size(1))
     else:
         nums_effective_beta_per_domain = ValueError("beta flag is not on")
 
-    ret = self._expand_tensors(d, batch)
-    interm_bounds, lb_last, _, c, new_x, _, _ = ret
     AlphaValueData.from_domain_dict(d).attach_to_net(self)
 
     if beta:

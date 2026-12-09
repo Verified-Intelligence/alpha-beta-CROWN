@@ -20,7 +20,8 @@ import arguments
 from load_model import Customized
 import attack.attack_utils as attack_utils
 from attack.attack_utils import (OSI_init_C, boundary_attack, precompute_group_indices,
-                                 PGDAttackResult, AdamClipping)
+                                 PGDAttackResult, AdamClipping,
+                                 l2_delta_norm, project_l2_delta)
 from utils import pad_list_of_input_to_tensor
 
 torch._C._jit_set_profiling_executor(False)
@@ -201,7 +202,7 @@ def pgd_attack_with_general_specs(model, X, data_min, data_max, C_mat, rhs_mat,
                                     use_adam=True, normalize=lambda x: x,
                                     initialization='uniform', GAMA_loss=False,
                                     num_restarts=None, pgd_steps=None,
-                                    vnnlib=None) -> PGDAttackResult:
+                                    vnnlib=None, l2_epsilon=None) -> PGDAttackResult:
     ''' the functional function for pgd attack
 
     :param model: PyTorch model under attack.
@@ -219,6 +220,8 @@ def pgd_attack_with_general_specs(model, X, data_min, data_max, C_mat, rhs_mat,
     :param num_restarts: number of restarts
     :param pgd_steps: number of pgd steps
     :param vnnlib: parsed VNNLIB spec for concrete counterexample validation
+    :param l2_epsilon: radius of an L2 ball around X for an L2 attack: steps along the
+        L2-normalized gradient, projected onto the ball (data_min/max must contain it)
     '''
     device = X.device
     attack_iters = arguments.Config["attack"]["pgd_steps"] if pgd_steps is None else pgd_steps
@@ -299,10 +302,21 @@ def pgd_attack_with_general_specs(model, X, data_min, data_max, C_mat, rhs_mat,
     else:
         raise ValueError(f"Unknown initialization method {initialization}")
 
+    def project(d):
+        """Project d [batch, num_or, num_restarts, *input_shape] onto the L2 ball, if any."""
+        return d if l2_epsilon is None else project_l2_delta(d, l2_epsilon, 3)
+
+    if l2_epsilon is not None:
+        # L2: start inside the ball with restart 0 at x, and step along the normalized gradient
+        # instead of Adam's sign step (which keeps every iterate a scaled sign vector).
+        with torch.no_grad():
+            delta.copy_(project(delta))
+            delta[:, :, 0] = 0
+        use_adam = False
     if use_adam:
         opt = AdamClipping(params=[delta], lr=alpha)
         scheduler = torch.optim.lr_scheduler.ExponentialLR(opt, lr_decay)
-    else:
+    elif torch.is_tensor(alpha):
         # alpha: [num_or, *input_shape] -> [1, num_or, 1, *input_shape]
         # will boardcast to [batch, num_or, num_restarts, *input_shape] when used.
         alpha = alpha.unsqueeze(1).unsqueeze(0)
@@ -420,15 +434,21 @@ def pgd_attack_with_general_specs(model, X, data_min, data_max, C_mat, rhs_mat,
             opt.zero_grad(set_to_none=True)
             scheduler.step()
         else:
-            d = delta + alpha * torch.sign(delta.grad)
+            if l2_epsilon is None:
+                d = delta + alpha * torch.sign(delta.grad)
+            else:
+                # [batch, num_or, num_restarts] -> broadcast over the input.
+                norm = l2_delta_norm(delta.grad, 3).clamp_min(torch.finfo(delta.dtype).tiny)
+                norm = norm.reshape(*norm.shape, *([1] * (delta.ndim - 3)))
+                d = delta + alpha * lr_decay ** iteration * delta.grad / norm
             d = torch.max(torch.min(d, delta_upper_limit), delta_lower_limit)
-            delta = d.detach().requires_grad_()
+            delta = project(d).detach().requires_grad_()
 
         if restart_when_stuck:
             unchanged = ((delta - old_delta).abs().sum([1] + list(range(3, delta.ndim)), keepdim=True) == 0).to(delta.dtype)
             total_replaced_deltas += int(unchanged.sum().item())
             new_init = (torch.empty_like(X).uniform_() * (delta_upper_limit - delta_lower_limit) + delta_lower_limit)
-            delta.data.copy_(delta * (1 - unchanged) + new_init * unchanged)
+            delta.data.copy_(project(delta * (1 - unchanged) + new_init * unchanged))
 
     if restart_when_stuck:
         total_num_deltas = batch_size * num_restarts * (iteration + 1)

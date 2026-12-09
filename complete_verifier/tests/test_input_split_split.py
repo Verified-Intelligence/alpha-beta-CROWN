@@ -165,6 +165,26 @@ class TestInputSplitParallelWithSplitHint(unittest.TestCase):
         # Verify bounds are valid
         self.assertTrue((new_x_L <= new_x_U).all())
 
+    def test_repeated_dimension_uses_hint_then_midpoints(self):
+        """A hint on a child boundary leaves later cuts at the midpoint."""
+        from input_split.split import input_split_parallel
+
+        x_L = torch.tensor([[0.0, 10.0]])
+        x_U = torch.tensor([[8.0, 12.0]])
+        # The first cut is at 2; the two children then split at 5 and 1.
+        expected_lower = torch.tensor([
+            [5.0, 10.0], [1.0, 10.0], [2.0, 10.0], [0.0, 10.0]])
+        expected_upper = torch.tensor([
+            [8.0, 12.0], [2.0, 12.0], [5.0, 12.0], [1.0, 12.0]])
+        for hint in ([2.0], [2.0, 11.0]):
+            with self.subTest(hint=hint):
+                lower, upper, depth = input_split_parallel(
+                    x_L, x_U, x_L.shape, split_depth=2,
+                    i_idx=torch.tensor([[0]]), split_hint=hint)
+                self.assertEqual(depth, 2)
+                torch.testing.assert_close(lower, expected_lower)
+                torch.testing.assert_close(upper, expected_upper)
+
     def test_split_hint_wrong_length_raises(self):
         """Test that split_hint with wrong length raises assertion."""
         from input_split.split import input_split_parallel
@@ -249,25 +269,45 @@ class TestInputSplitParallelSplitPartitions(unittest.TestCase):
 class TestInputSplitParallelEdgeCases(unittest.TestCase):
     """Edge case tests for input_split_parallel."""
 
-    def test_split_depth_larger_than_indices(self):
-        """Test when split_depth exceeds available indices."""
+    def test_cycles_selected_dimensions(self):
+        """Three cuts over two candidates partition the first dimension twice."""
         from input_split.split import input_split_parallel
 
-        batch_size = 1
-        input_dim = 3
-        x_L = torch.zeros(batch_size, input_dim)
-        x_U = torch.ones(batch_size, input_dim)
-        shape = (batch_size, input_dim)
-        i_idx = torch.tensor([[0, 1]])  # Only 2 indices
-
-        # Request depth 5 but only 2 indices available
+        x_L = torch.tensor([[0.0, 0.0, 10.0]], dtype=torch.float64)
+        x_U = torch.tensor([[4.0, 2.0, 14.0]], dtype=torch.float64)
         new_x_L, new_x_U, actual_depth = input_split_parallel(
-            x_L, x_U, shape, split_depth=5, i_idx=i_idx
-        )
+            x_L, x_U, x_L.shape, split_depth=3,
+            i_idx=torch.tensor([[0, 1]]))
 
-        # Depth should be capped at available indices
-        self.assertEqual(actual_depth, 2)
-        self.assertEqual(new_x_L.shape[0], batch_size * 4)
+        # Partition-major rows cover the 4-by-2 grid; coordinate 2 is unchanged.
+        expected_lower = torch.tensor([
+            [3.0, 1.0, 10.0], [1.0, 1.0, 10.0],
+            [3.0, 0.0, 10.0], [1.0, 0.0, 10.0],
+            [2.0, 1.0, 10.0], [0.0, 1.0, 10.0],
+            [2.0, 0.0, 10.0], [0.0, 0.0, 10.0]], dtype=torch.float64)
+        expected_upper = expected_lower + torch.tensor([1.0, 1.0, 4.0])
+        self.assertEqual(actual_depth, 3)
+        torch.testing.assert_close(new_x_L, expected_lower)
+        torch.testing.assert_close(new_x_U, expected_upper)
+        torch.testing.assert_close(x_L, torch.tensor(
+            [[0.0, 0.0, 10.0]], dtype=torch.float64))
+        torch.testing.assert_close(x_U, torch.tensor(
+            [[4.0, 2.0, 14.0]], dtype=torch.float64))
+
+    def test_zero_depth_or_empty_candidates_preserves_box(self):
+        """A zero-depth or empty-candidate split returns the original box."""
+        from input_split.split import input_split_parallel
+
+        x_L = torch.tensor([[0.0, 1.0]])
+        x_U = torch.tensor([[2.0, 3.0]])
+        for depth, indices in ((0, [[0]]), (3, [[]])):
+            with self.subTest(depth=depth, indices=indices):
+                lower, upper, actual_depth = input_split_parallel(
+                    x_L, x_U, x_L.shape, split_depth=depth,
+                    i_idx=torch.tensor(indices, dtype=torch.long))
+                self.assertEqual(actual_depth, 0)
+                torch.testing.assert_close(lower, x_L)
+                torch.testing.assert_close(upper, x_U)
 
     def test_single_dimension_input(self):
         """Test with single dimension input."""
@@ -779,36 +819,38 @@ class TestInputSplitAndRepeatBasic(unittest.TestCase):
         self.assertEqual(len(result), 10)
 
     @patch('input_split.split.arguments.Config', new_callable=dict)
-    def test_with_all_optional_params(self, mock_config):
-        """Test with all optional parameters provided."""
+    def test_repeated_dimensions_preserve_parent_data(self, mock_config):
+        """Each child carries its parent's specs, alpha, and constraints."""
         from input_split.split import input_split_and_repeat
 
         mock_config['solver'] = {
-            'min_batch_size_ratio': 0.5,
-            'batch_size': 64
+            'min_batch_size_ratio': 1.0,
+            'batch_size': 18
         }
 
-        batch_size = 2
-        input_dim = 3
-        x_L = torch.zeros(batch_size, input_dim)
-        x_U = torch.ones(batch_size, input_dim)
-        shape = (batch_size, input_dim)
+        # Each parent gets three cuts on its selected dimension. Coordinate 2
+        # identifies the parent independently of the metadata being repeated.
+        x_L = torch.tensor([[0.0, 0.0, 10.0], [0.0, 0.0, 20.0]])
+        x_U = torch.tensor([[8.0, 8.0, 10.0], [8.0, 8.0, 20.0]])
         i_idx = torch.tensor([[0], [1]])
 
-        cs = torch.randn(batch_size, 2, 5)
-        thresholds = torch.zeros(batch_size, 2)
-        dm_lb = torch.randn(batch_size, 2)
-        alphas = {'m1': {'s1': torch.randn(2, 2, batch_size, 3)}}
-        spec_size = torch.tensor([2, 2])
-        lA = torch.randn(batch_size, 2, 3)
-        lbias = torch.randn(batch_size, 2)
-        constraints = (torch.randn(batch_size, 2, 3), torch.randn(batch_size, 2))
+        cs = torch.arange(8.0).reshape(2, 2, 2)
+        thresholds = torch.tensor([[0.0, 1.0], [2.0, 3.0]])
+        dm_lb = torch.tensor([[-4.0, -3.0], [-2.0, -1.0]])
+        # Alpha stores its parent batch on axis 2, after direction and spec.
+        alpha = torch.arange(16.0).reshape(2, 2, 2, 2) / 16
+        alphas = {'m1': {'s1': alpha}}
+        spec_size = torch.tensor([2, 1])
+        lA = torch.arange(12.0).reshape(2, 2, 3)
+        lbias = torch.tensor([[1.0, 2.0], [3.0, 4.0]])
+        constraints = (torch.arange(6.0).reshape(2, 1, 3),
+                       torch.tensor([[5.0], [6.0]]))
 
         result = input_split_and_repeat(
             x_L=x_L,
             x_U=x_U,
-            current_domain_num=batch_size,
-            shape=shape,
+            current_domain_num=2,
+            shape=x_L.shape,
             i_idx=i_idx,
             cs=cs,
             thresholds=thresholds,
@@ -820,17 +862,43 @@ class TestInputSplitAndRepeatBasic(unittest.TestCase):
             constraints=constraints
         )
 
-        # Verify all outputs are not None
-        new_x_L, new_x_U = result[0], result[1]
-        self.assertTrue((new_x_L <= new_x_U).all())
-        self.assertIsNotNone(result[2])  # cs
-        self.assertIsNotNone(result[3])  # thresholds
-        self.assertIsNotNone(result[4])  # dm_lb
-        self.assertIsNotNone(result[5])  # alphas
-        self.assertIsNotNone(result[6])  # spec_size
-        self.assertIsNotNone(result[7])  # lA
-        self.assertIsNotNone(result[8])  # lbias
-        self.assertIsNotNone(result[9])  # constraints
+        (new_x_L, new_x_U, repeated_cs, repeated_thresholds, repeated_dm_lb,
+         repeated_alphas, repeated_spec_size, repeated_lA, repeated_lbias,
+         repeated_constraints) = result
+        parent_indices = torch.tensor([0, 1] * 8)
+        torch.testing.assert_close(new_x_L[:, 2], x_L[parent_indices, 2])
+        torch.testing.assert_close(new_x_U - new_x_L, torch.tensor(
+            [[1.0, 8.0, 0.0], [8.0, 1.0, 0.0]]).repeat(8, 1))
+        for original, repeated in zip(
+                (cs, thresholds, dm_lb, spec_size, lA, lbias, *constraints),
+                (repeated_cs, repeated_thresholds, repeated_dm_lb,
+                 repeated_spec_size, repeated_lA, repeated_lbias,
+                 *repeated_constraints)):
+            torch.testing.assert_close(repeated, original[parent_indices])
+        torch.testing.assert_close(
+            repeated_alphas['m1']['s1'], alpha[:, :, parent_indices])
+
+    @patch('input_split.split.arguments.Config', new_callable=dict)
+    def test_stops_repeating_when_a_cut_cannot_subdivide(self, mock_config):
+        """A saturated box stops extra levels without changing parent alignment."""
+        from input_split.split import input_split_and_repeat
+
+        mock_config['solver'] = {'min_batch_size_ratio': 1.0, 'batch_size': 18}
+        x_L = torch.tensor([[1.0], [0.0]], dtype=torch.float32)
+        cs = torch.tensor([[[1.0]], [[-1.0]]])
+        # The first parent is either a point or has no interior FP32 value.
+        for upper_endpoint in (1.0, 1.0 + 2 ** -23):
+            with self.subTest(upper_endpoint=upper_endpoint):
+                x_U = torch.tensor([[upper_endpoint], [8.0]], dtype=x_L.dtype)
+                lower, upper, repeated_cs, *_ = input_split_and_repeat(
+                    x_L, x_U, current_domain_num=2, shape=x_L.shape,
+                    i_idx=torch.zeros((2, 1), dtype=torch.long), cs=cs)
+
+                torch.testing.assert_close(lower, torch.tensor(
+                    [[1.0], [4.0], [1.0], [0.0]]), rtol=0, atol=0)
+                torch.testing.assert_close(upper, torch.tensor(
+                    [[upper_endpoint], [8.0], [1.0], [4.0]]), rtol=0, atol=0)
+                torch.testing.assert_close(repeated_cs, cs[[0, 1, 0, 1]])
 
 
 class TestInputSplitAndRepeatWithSplitHint(unittest.TestCase):
@@ -872,51 +940,29 @@ class TestInputSplitAndRepeatSplitPartitions(unittest.TestCase):
 
     @patch('input_split.split.arguments.Config', new_callable=dict)
     def test_with_ternary_partitions(self, mock_config):
-        """Test input_split_and_repeat with 3 partitions."""
-        import math
-        from input_split.split import input_split_and_repeat, get_split_depth
+        """Repeated ternary cuts tile a one-dimensional domain with nine boxes."""
+        from input_split.split import input_split_and_repeat
 
-        min_batch_size_ratio = 0.5
-        config_batch_size = 64
         mock_config['solver'] = {
-            'min_batch_size_ratio': min_batch_size_ratio,
-            'batch_size': config_batch_size
+            'min_batch_size_ratio': 1.0,
+            'batch_size': 10
         }
 
-        current_domain_num = 1
-        input_dim = 2
-        split_partitions = 3
-        x_L = torch.zeros(current_domain_num, input_dim)
-        x_U = torch.ones(current_domain_num, input_dim)
-        shape = (current_domain_num, input_dim)
-        # Provide enough indices for depth 3 splits
-        i_idx = torch.tensor([[0, 1, 0]])
-
-        # Calculate expected depth using the same formula as get_split_depth
-        min_batch_size = min_batch_size_ratio * config_batch_size
-        computed_depth = int(math.log(min_batch_size // current_domain_num) // math.log(split_partitions))
-        computed_depth = max(computed_depth, 1)
-
-        # Verify our calculation matches the function
-        actual_computed_depth = get_split_depth(current_domain_num, split_partitions)
-        self.assertEqual(actual_computed_depth, computed_depth)
-
-        # Actual depth used is min(computed_depth, i_idx.size(1)) per input_split_parallel
-        actual_depth = min(computed_depth, i_idx.size(1))
-
+        x_L = torch.tensor([[0.0]])
+        x_U = torch.tensor([[9.0]])
         result = input_split_and_repeat(
             x_L=x_L,
             x_U=x_U,
-            current_domain_num=current_domain_num,
-            shape=shape,
-            i_idx=i_idx,
-            split_partitions=split_partitions
+            current_domain_num=1,
+            shape=x_L.shape,
+            i_idx=torch.tensor([[0]]),
+            split_partitions=3
         )
 
-        new_x_L = result[0]
-        # With ternary partitions, batch should be multiplied by split_partitions^depth
-        expected_batch_size = current_domain_num * (split_partitions ** actual_depth)
-        self.assertEqual(new_x_L.shape[0], expected_batch_size)
+        lower, upper = result[:2]
+        order = lower[:, 0].argsort()
+        torch.testing.assert_close(lower[order, 0], torch.arange(9.0))
+        torch.testing.assert_close(upper[order, 0], torch.arange(1.0, 10.0))
 
 
 class TestSplitCoverageComputation(unittest.TestCase):

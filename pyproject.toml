@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "abcrown"
-version = "0.8.0"
+version = "0.8.1"
 description = "alpha-beta-CROWN: An Efficient, Scalable and GPU Accelerated Neural Network Verifier (winner of VNN-COMP 2021, 2022, 2023, 2024, 2025)"
 readme = "README.md"
 requires-python = "~=3.11.0"
@@ -32,6 +32,7 @@ dependencies = [
     # [project.optional-dependencies] and [tool.uv.sources] sections below.
     "torch==2.11.0",
     "torchvision>=0.21.0",
+    "scipy>=1.8",  # SDP-CROWN conic solvers and sparse spectral norms
     "numpy>=2.0.0",
     "pyyaml>=6.0.3",
     "tqdm>=4.67.3",
@@ -85,6 +86,10 @@ cu130 = [
     "torch==2.11.0",
     "torchvision>=0.21.0",
 ]
+
+[dependency-groups]
+# Exercise the optional LP integrations in development and CI.
+dev = ["highspy>=1.7"]
 
 [project.urls]
 Homepage = "https://github.com/Verified-Intelligence/alpha-beta-CROWN"
@@ -144,4 +149,8 @@ explicit = true
 
 [tool.setuptools.packages.find]
 include = ["abcrown", "auto_LiRPA*", "complete_verifier*"]
-exclude = ["complete_verifier.auto_LiRPA*"]
+exclude = ["complete_verifier.auto_LiRPA*", "complete_verifier.gear.tests*"]
+
+[tool.setuptools.package-data]
+auto_LiRPA = ["sdp/constraints/assets/*.bin"]
+"complete_verifier.gear" = ["configs/gear.yaml", "relaxation/*.cpp"]

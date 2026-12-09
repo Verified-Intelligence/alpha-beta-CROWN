@@ -23,17 +23,26 @@ from typing import TYPE_CHECKING, Literal
 
 import torch
 
+from auto_LiRPA.sdp.activation import clear_split_state, split_group
 from state.traits_mixin import DictLikeMixIn
 from utils import transfer_obj
 
 if TYPE_CHECKING:
     from beta_CROWN_solver import LiRPANet
 
+# `part` keeps the final node plus configured optimized intermediates;
+# `all` keeps every starting node present in the network.
 AlphaDataStartingNodeScope = Literal["part", "all"]
-"""
-* part: For each layer, starting_nodes=alpha_start_nodes (final node + --optimized_interm)
-* all: For each layer, starting_nodes=all that present in the network
-"""
+# Prefix of the BaB domain entries that hold the SDP-CROWN state of an activation.
+SDP_DOMAIN_PREFIX = "__sdp_crown__:"
+
+
+def sdp_state_dicts(activation):
+    """The SDP-CROWN state on an activation, `{group: {start node: tensor}}`.
+
+    It has alpha's layout `[side, spec, batch, ...]` (one dummy side), so it travels with alpha.
+    """
+    return getattr(activation, "sdp_split", {})
 
 
 def resolve_alpha_storage_dtype(
@@ -74,6 +83,36 @@ class AlphaValueData(DictLikeMixIn):
     _data: dict
 
     @staticmethod
+    def _add_sdp_values(
+        raw_data: dict,
+        net: "LiRPANet",
+        *,
+        kept_start_nodes=None,
+        move: bool = False,
+    ):
+        """Add the SDP-CROWN state of the activations under `SDP_DOMAIN_PREFIX` names."""
+        for activation in net.net.get_enabled_alpha_activations():
+            # Under its own prefix the state keeps its dtype when alpha is stored in float16.
+            for parameter_name, parameter_dict in sdp_state_dicts(activation).items():
+                storage_name = (
+                    f"{SDP_DOMAIN_PREFIX}{parameter_name}:{activation.name}"
+                )
+                values = {}
+                for spec_name, value in parameter_dict.items():
+                    if (kept_start_nodes is not None
+                            and spec_name not in kept_start_nodes):
+                        continue
+                    if not isinstance(value, torch.Tensor):
+                        continue
+                    values[spec_name] = value.detach()
+                    if move:
+                        parameter_dict[spec_name] = ValueError(
+                            "SDP parameter has been moved into BaB domain storage."
+                        )
+                if values:
+                    raw_data[storage_name] = values
+
+    @staticmethod
     def from_net_part(
         net: "LiRPANet",
         *,
@@ -90,7 +129,7 @@ class AlphaValueData(DictLikeMixIn):
         net.alpha_drop_unused()
         alpha_start_nodes = net.alpha_start_nodes
         raw_alpha_by_layer = {}
-        optimizable_activations = net.net.get_enabled_opt_act()
+        optimizable_activations = net.net.get_enabled_alpha_activations()
 
         for m in optimizable_activations:
             raw_alpha_by_layer[m.name] = {}
@@ -103,6 +142,9 @@ class AlphaValueData(DictLikeMixIn):
                             "before assigning it again."
                         )
 
+        AlphaValueData._add_sdp_values(
+            raw_alpha_by_layer, net,
+            kept_start_nodes=alpha_start_nodes, move=move)
         return AlphaValueData(_data=raw_alpha_by_layer)
 
     @staticmethod
@@ -120,7 +162,7 @@ class AlphaValueData(DictLikeMixIn):
             An AlphaValueData instance containing the extracted alpha values
         """
         raw_alpha_by_layer = {}
-        optimizable_activations = net.net.get_enabled_opt_act()
+        optimizable_activations = net.net.get_enabled_alpha_activations()
 
         for m in optimizable_activations:
             raw_alpha_by_layer[m.name] = {}
@@ -132,6 +174,8 @@ class AlphaValueData(DictLikeMixIn):
                         "before assigning it again."
                     )
 
+        AlphaValueData._add_sdp_values(
+            raw_alpha_by_layer, net, move=move)
         return AlphaValueData(_data=raw_alpha_by_layer)
 
     @staticmethod
@@ -171,8 +215,19 @@ class AlphaValueData(DictLikeMixIn):
             net: The network to attach to.
         """
 
-        optimizable_activations = net.net.get_enabled_opt_act()
+        # Replace the nodes' whole split-PDHG state, including groups these domains lack.
+        clear_split_state(net.net)
+        for storage_name, values in self._data.items():
+            if not storage_name.startswith(SDP_DOMAIN_PREFIX):
+                continue
+            encoded = storage_name[len(SDP_DOMAIN_PREFIX):]
+            parameter_name, layer_name = encoded.split(":", maxsplit=1)
+            # Not optimizer leaves: kept as stored, without gradients.
+            group = split_group(net.net[layer_name], parameter_name)
+            for spec_name, value in values.items():
+                group[spec_name] = value.detach()
 
+        optimizable_activations = net.net.get_enabled_alpha_activations()
         for m in optimizable_activations:
             layer_alpha = self._data.get(m.name)
             if not layer_alpha:
@@ -229,9 +284,14 @@ class AlphaValueData(DictLikeMixIn):
         new_dict = AlphaValueData(_data={})
         for layer_name, layer_alpha in self.items():
             if isinstance(layer_alpha, dict):
+                layer_dtype = (
+                    None if layer_name.startswith(SDP_DOMAIN_PREFIX)
+                    else dtype
+                )
                 new_dict[layer_name] = {
                     spec_name: alpha.to(
-                        device=device, dtype=dtype, non_blocking=non_blocking
+                        device=device, dtype=layer_dtype,
+                        non_blocking=non_blocking
                     )
                     for spec_name, alpha in layer_alpha.items()
                 }
@@ -275,7 +335,7 @@ class AlphaFullInfoData(DictLikeMixIn):
         """
         net.alpha_drop_unused()
         raw_alpha_by_layer = {}
-        optimizable_activations = net.net.get_enabled_opt_act()
+        optimizable_activations = net.net.get_enabled_alpha_activations()
 
         for m in optimizable_activations:
             if not move:
@@ -283,6 +343,14 @@ class AlphaFullInfoData(DictLikeMixIn):
             else:
                 raw_alpha_by_layer[m.name] = m.pop_alpha()
 
+        sdp_values = {}
+        AlphaValueData._add_sdp_values(
+            sdp_values, net,
+            kept_start_nodes=net.alpha_start_nodes, move=move)
+        raw_alpha_by_layer.update({
+            name: {"alpha": values}
+            for name, values in sdp_values.items()
+        })
         return AlphaFullInfoData(_data=raw_alpha_by_layer)
 
     @staticmethod
@@ -300,7 +368,7 @@ class AlphaFullInfoData(DictLikeMixIn):
             An AlphaFullInfoData instance containing the extracted alpha values
         """
         raw_alpha_by_layer = {}
-        optimizable_activations = net.net.get_enabled_opt_act()
+        optimizable_activations = net.net.get_enabled_alpha_activations()
 
         for m in optimizable_activations:
             if not move:
@@ -308,6 +376,13 @@ class AlphaFullInfoData(DictLikeMixIn):
             else:
                 raw_alpha_by_layer[m.name] = m.pop_alpha()
 
+        sdp_values = {}
+        AlphaValueData._add_sdp_values(
+            sdp_values, net, move=move)
+        raw_alpha_by_layer.update({
+            name: {"alpha": values}
+            for name, values in sdp_values.items()
+        })
         return AlphaFullInfoData(_data=raw_alpha_by_layer)
 
     @staticmethod
@@ -338,11 +413,13 @@ class AlphaFullInfoData(DictLikeMixIn):
         new_dict = AlphaFullInfoData(_data={})
         for layer_name, layer_alpha in self.items():
             if isinstance(layer_alpha, dict):
+                # The SDP state keeps its dtype (no float16 storage).
+                sdp_layer = layer_name.startswith(SDP_DOMAIN_PREFIX)
                 new_dict[layer_name] = {
                     item_name: transfer_obj(
                         item,
                         device=device,
-                        dtype=dtype if item_name == 'alpha' else None,
+                        dtype=dtype if item_name == 'alpha' and not sdp_layer else None,
                         non_blocking=non_blocking,
                     )
                     for item_name, item in layer_alpha.items()

@@ -48,6 +48,9 @@ We document all configuration options in [this file](abcrown_all_params.yaml)
 and we provide a wide range of examples of configurations in the [`exp_configs`](../exp_configs)
 folder. We provide more detailed instructions in the next sections.
 
+For inferred ReLU phase cuts, see the [BICCOS guide](biccos.md), including
+configuration examples, supported queries, and the rules for strengthening cuts.
+
 
 Guide on Algorithm Selection
 -------------------

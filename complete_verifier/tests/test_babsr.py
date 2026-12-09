@@ -17,6 +17,7 @@
 import os
 import sys
 import unittest
+from types import SimpleNamespace
 from heuristics.decision_types import BranchingDecisions
 from unittest.mock import MagicMock, patch, PropertyMock
 
@@ -41,19 +42,15 @@ def create_mock_net(num_layers=2, neurons_per_layer=5, include_inputs=True):
                        Set to False for simpler mocks that don't need input references.
 
     Returns:
-        MagicMock configured as a network with split_nodes, split_activations, and split_indices.
+        A network stub with split_nodes and split_activations.
 
     Key structure:
         - split_nodes[i].name = 'layer{i}' - used for mask keys
         - split_activations['layer{i}'] = [(activation,)] where activation.name = 'act_layer{i}'
         - activation.inputs[0].name = 'pre_layer{i}' - used for lower/upper bounds keys (if include_inputs=True)
     """
-    mock_net = MagicMock()
-    mock_net.final_name = 'output'
-
     split_nodes = []
     split_activations = {}
-    split_indices = []
 
     for i in range(num_layers):
         mock_node = MagicMock()
@@ -69,16 +66,15 @@ def create_mock_net(num_layers=2, neurons_per_layer=5, include_inputs=True):
 
         split_nodes.append(mock_node)
         split_activations[f'layer{i}'] = [(mock_activation,)]
-        split_indices.append(i)
 
-    mock_net.split_nodes = split_nodes
-    mock_net.split_activations = split_activations
-    mock_net.split_indices = split_indices
+    return SimpleNamespace(
+        final_name='output',
+        split_nodes=split_nodes,
+        split_activations=split_activations,
+    )
 
-    return mock_net
 
-
-def create_domains(batch=2, neurons=5, cs_value='default', use_zeros=False):
+def create_domains(batch=2, neurons=5, cs_value='default', zero_las=False):
     """Create a domains dict for testing branching decisions.
 
     Args:
@@ -86,8 +82,7 @@ def create_domains(batch=2, neurons=5, cs_value='default', use_zeros=False):
         neurons: Number of neurons per layer.
         cs_value: Value for 'cs' key. Use 'default' for torch.ones(batch, 1),
                  None for None, or provide a custom tensor.
-        use_zeros: If True, use zeros for bounds and lAs (for testing edge cases).
-                  If False, use standard values (-ones/ones for bounds, rand for lAs).
+        zero_las: Use zero lA coefficients to produce zero branching scores.
 
     Returns:
         Dict with lower_bounds, upper_bounds, mask, lAs, and cs keys.
@@ -97,14 +92,9 @@ def create_domains(batch=2, neurons=5, cs_value='default', use_zeros=False):
     else:
         cs = cs_value
 
-    if use_zeros:
-        lower_val = torch.zeros(batch, neurons)
-        upper_val = torch.zeros(batch, neurons)
-        lAs_val = torch.zeros(batch, 1, neurons)
-    else:
-        lower_val = -torch.ones(batch, neurons)
-        upper_val = torch.ones(batch, neurons)
-        lAs_val = torch.rand(batch, 1, neurons)
+    lower_val = -torch.ones(batch, neurons)
+    upper_val = torch.ones(batch, neurons)
+    make_las = torch.zeros if zero_las else torch.rand
 
     return {
         'lower_bounds': {
@@ -122,8 +112,8 @@ def create_domains(batch=2, neurons=5, cs_value='default', use_zeros=False):
             'layer1': torch.ones(batch, neurons),
         },
         'lAs': {
-            'act_layer0': lAs_val.clone(),
-            'act_layer1': torch.rand(batch, 1, neurons) if not use_zeros else lAs_val.clone(),
+            'act_layer0': make_las(batch, 1, neurons),
+            'act_layer1': make_las(batch, 1, neurons),
         },
         'cs': cs,
     }
@@ -709,24 +699,21 @@ class TestBabsrBranchingRandomFallback(unittest.TestCase):
     """Tests for random fallback in BabsrBranching."""
 
     def test_random_fallback_with_low_scores(self):
-        """Test that random fallback is used when scores are below threshold."""
+        """Select the remaining unmasked neuron when branching scores are zero."""
         from heuristics.babsr import BabsrBranching
 
-        mock_net = create_mock_net()
-        branching = BabsrBranching(mock_net)
-        # All zero scores should trigger random fallback
-        domains = create_domains(use_zeros=True)
+        branching = BabsrBranching(create_mock_net())
+        domains = create_domains(batch=1, neurons=3, zero_las=True)
+        for layer_mask in domains['mask'].values():
+            layer_mask.zero_()
+        domains['mask']['layer1'][0, 2] = 1
+        domains['mask']['pre_layer1'][0, 2] = 1
 
         with patch('heuristics.babsr.get_preact_params', return_value=0):
-            with patch('builtins.print'):  # Suppress random dict print
-                _info = branching.compute_branching_decisions(
-                    domains, split_depth=1
-                )
-                decision = _info.branching_decision
-                points = _info.branching_points
-                split_depth = _info.split_depth
+            result = branching.compute_branching_decisions(domains, split_depth=1)
 
-        self.assertIsNotNone(decision)
+        self.assertEqual(result.branching_decision, [(1, 2)])
+        self.assertEqual(result.split_depth, 1)
 
 
 class TestBabsrBranchingICPScoreCounter(unittest.TestCase):
